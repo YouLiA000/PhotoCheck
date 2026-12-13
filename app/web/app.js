@@ -8,27 +8,33 @@ function esc(s) {
   }[c]));
 }
 
-const state = {
-  samples: [],
-  sourceId: null,
-  title: '',
-  width: 0,
-  height: 0,
-  detections: [],
-  selected: new Set(),
-  manual: [],
-  result: null,
-  view: 'detect',
-  autoRun: false,
-  manualMode: false,
-  detected: false,   // 这张图跑过检测没有——决定脚注要不要出现
-  analysisId: null,
-  revision: 1,
-  zoom: 1,
-  working: false,
-  warnings: [],
-  methodNote: '',
-};
+function newReview() {
+  return {
+    method: 'solid',
+    approved: false,
+    sourceId: null,
+    title: '',
+    width: 0,
+    height: 0,
+    detections: [],
+    selected: new Set(),
+    manual: [],
+    result: null,
+    view: 'detect',
+    autoRun: false,
+    manualMode: false,
+    detected: false,   // 这张图跑过检测没有——决定脚注要不要出现
+    analysisId: null,
+    revision: 1,
+    zoom: 1,
+    working: false,
+    warnings: [],
+    methodNote: '',
+  };
+}
+
+let state = newReview();
+let batch = [];
 
 /* ---------------- 基础 ---------------- */
 
@@ -51,7 +57,7 @@ function toast(message, isError = false) {
 }
 
 function busy(on, text = '处理中…') {
-  const wrap = $('#wrap');
+  const wrap = $('.stage');
   state.working = on;
   $('main').inert = on;
   const old = wrap.querySelector('.loading');
@@ -71,11 +77,12 @@ async function refreshStatus() {
     const engine = $('#pillEngine');
     const tools = $('#pillTools');
     const detectors = st.detectors || {};
+    const label = key => ({ok: '就绪', unavailable: '不可用'})[detectors[key]] || '待检查';
     if (st.warm_warning && !st.warm) {
       engine.textContent = '引擎预热失败，请运行自检';
       engine.className = 'pill warn';
     } else if (st.warm) {
-      engine.textContent = `引擎就绪 · OCR ${detectors.ocr || '?'} / 码 ${detectors.qr || '?'} / 人脸 ${detectors.face || '?'}`;
+      engine.textContent = `引擎就绪 · OCR ${label('ocr')} / 码 ${label('qr')} / 人脸 ${label('face')}`;
       const limited = ['ocr', 'qr', 'face'].some(k => detectors[k] !== 'ok') ||
         detectors.qr_backend === 'cv2';
       if (limited) {
@@ -104,7 +111,6 @@ async function refreshStatus() {
 
 async function loadSamples() {
   const { samples } = await api('/api/samples');
-  state.samples = samples;
   const box = $('#gallery');
   box.innerHTML = '';
   samples.forEach((s) => {
@@ -116,6 +122,7 @@ async function loadSamples() {
     el.addEventListener('click', () => choose(`sample:${s.id}`, s.title));
     box.appendChild(el);
   });
+  return samples;
 }
 
 function markActive(sourceId) {
@@ -126,52 +133,55 @@ function markActive(sourceId) {
 
 /* ---------------- 选图与检测 ---------------- */
 
-async function choose(sourceId, title) {
-  if (state.working) return;
-  state.sourceId = sourceId;
-  state.detections = [];
-  state.selected.clear();
-  state.warnings = [];
+function resetView() {
   $('#btnProcess').disabled = true;
   $('#cleanup').hidden = true;
   $('#placeholder').hidden = false;
   $('#stageImg').hidden = true;
-  $('#file').value = '';
-  $('#stageImg').removeAttribute('src');
+  $('#method').value = state.method;
+  state.manualMode = false;
+  $('#btnManual').classList.remove('active');
+  $('#wrap').classList.remove('adding');
+  for (const id of ['stageImg', 'cmpBefore', 'cmpAfter', 'afterImg']) {
+    $('#' + id).removeAttribute('src');
+  }
   $('#overlay').replaceChildren();
   $('#list').replaceChildren();
-  $('#stageTitle').textContent = title;
+  $('#stageTitle').textContent = state.title;
   for (const id of ['stageSub', 'timing', 'metaNote', 'countBadge', 'hintLine']) {
     $('#' + id).textContent = '';
   }
   $('#reviewNote').hidden = true;
-  state.title = title || '已上传的照片';
-  state.result = null;
-  state.manual = [];
-  updateManualTools();
-  state.detected = false;
-  state.analysisId = null;
-  state.revision = 1;
-  state.methodNote = '';
-  setView('detect');
   $('#report').hidden = true;
   $('#tabs').hidden = true;
-  markActive(sourceId);
+  updateManualTools();
+  setView('detect');
+  markActive(state.sourceId);
+}
+
+async function choose(sourceId, title) {
+  if (state.working || batch.length) return;
+  state = { ...newReview(), sourceId, title, autoRun: state.autoRun };
+  resetView();
   await detect();
 }
 
-async function detect() {
-  if (!state.sourceId) return;
+async function detect(file) {
+  if (!state.sourceId && !file) return;
   busy(true, '正在检测（首次会加载模型，最长约 30 秒）…');
   try {
-    const data = await api('/api/detect', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source_id: state.sourceId }),
-    });
+    const data = file
+      ? await api('/api/analyze-upload', {method: 'POST', body: file})
+      : await api('/api/detect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ source_id: state.sourceId }),
+        });
+    if (file) state.sourceId = data.source_id;
     if (data.source_id !== state.sourceId) return;
+    state.info = data;
+    state.error = false;
     state.warnings = data.warnings || [];
-    $('#cleanup').hidden = false;
     state.width = data.width;
     state.height = data.height;
     state.analysisId = data.analysis_id;
@@ -179,31 +189,46 @@ async function detect() {
     state.selected = new Set(state.detections.map((d) => d.id));
     state.detected = true;
 
-    $('#stageTitle').textContent = state.title;
-    const actionable = data.actionable_count;
-    $('#stageSub').textContent =
-      `${data.width}×${data.height}　检出 ${actionable} 项可处置　${(data.total_ms / 1000).toFixed(1)} 秒`;
-    $('#metaNote').textContent = data.meta_count
-      ? `另有 ${data.meta_count} 条拍摄信息（GPS／时间／机型等），不出现在清单里——它们始终整图清除。`
-      : '这张图没有拍摄信息（EXIF）。';
-    $('#timing').textContent = Object.entries(data.timings_ms || {})
-      .map(([k, v]) => `${k} ${Math.round(v)}ms`).join('　');
-
-    renderStage();
-    setView('detect');
-    reviewNote();
-    renderList();
-    $('#btnProcess').disabled = false;
-    updateHint();
+    presentReview();
     if (state.autoRun) {
       state.autoRun = false;
       const id = data.analysis_id;
       setTimeout(() => { if (id === state.analysisId) process(); }, 150);
     }
   } catch (err) {
+    state.error = true;
+    $('#stageSub').textContent = err.message;
     toast(err.message, true);
   } finally {
     busy(false);
+  }
+}
+
+function presentReview() {
+  const data = state.info;
+  $('#cleanup').hidden = !!batch.length;
+  $('#stageTitle').textContent = state.title;
+  const actionable = data.actionable_count;
+  $('#stageSub').textContent =
+    `${data.width}×${data.height}　检出 ${actionable} 项可处置　${(data.total_ms / 1000).toFixed(1)} 秒`;
+  $('#metaNote').textContent = data.meta_count
+    ? `另有 ${data.meta_count} 条拍摄信息（GPS／时间／机型等），不出现在清单里——它们始终整图清除。`
+    : '这张图没有拍摄信息（EXIF）。';
+  $('#timing').textContent = Object.entries(data.timings_ms || {})
+    .map(([k, v]) => `${k} ${Math.round(v)}ms`).join('　');
+
+  renderStage();
+  setView('detect');
+  reviewNote();
+  renderList();
+  $('#btnProcess').disabled = false;
+  updateHint();
+  if (state.result) {
+    renderReport(state.result);
+    showAfter(state.result);
+    showCompare(state.result.output_url);
+    $('#tabs').hidden = false;
+    setView('after');
   }
 }
 
@@ -394,6 +419,8 @@ function updateHint() {
 function invalidateResult(message) {
   if (!state.result) return;
   state.result = null;
+  state.approved = false;
+  if (batch.length) renderBatch();
   $('#report').hidden = true;
   $('#tabs').hidden = true;
   setView('detect');
@@ -511,6 +538,7 @@ async function process() {
       return;
     }
     state.result = report;
+    if (batch.length) renderBatch();
     reviewNote();
     drawOverlay();
     renderReport(report);
@@ -666,23 +694,20 @@ function setView(view) {
 
 /* ---------------- 上传 ---------------- */
 
-async function uploadFile(file) {
-  if (!file || state.working) return;
-  if (file.size > 40 * 1024 * 1024) { toast('图片超过 40 MB', true); return; }
-  busy(true, '正在读取图片…');
-  try {
-    const res = await fetch('/api/upload', {
-      method: 'POST',
-      body: file,
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || '上传失败');
-    busy(false);
-    await choose(data.source_id, file.name);
-  } catch (err) {
-    busy(false);
-    toast(err.message, true);
+async function uploadFiles(files) {
+  if (!files.length || state.working || batch.length) return;
+  if (files.length > 8 || files.some(file => file.size > 40 * 1024 * 1024)) {
+    toast('每次最多 8 张，每张不超过 40 MB', true);
+    return;
   }
+  if (files.length > 1) {
+    batch = files.map(file => ({ ...newReview(), file, title: file.name }));
+    await openReview(batch[0]);
+    return;
+  }
+  state = { ...newReview(), title: files[0].name };
+  resetView();
+  await detect(files[0]);
 }
 
 /* ---------------- 初始化 ---------------- */
@@ -707,6 +732,7 @@ async function cleanup() {
 
 function init() {
   $('#cleanup').onclick = cleanup;
+  setupBatch();
   $('#zoomIn').onclick = () => zoomTo(state.zoom + 0.5);
   $('#zoomOut').onclick = () => zoomTo(state.zoom - 0.5);
   $('#zoomReset').onclick = () => zoomTo(1);
@@ -717,21 +743,28 @@ function init() {
     bumpRevision('已补框，请重新生成脱敏副本');
   };
   loadSamples()
-    .then(() => {
+    .then((samples) => {
       // 深链：?s=demo-03 直接打开某个案例。**必须在图库加载完之后**，
       // 否则 state.samples 还是空的，找谁都找不到（第一版就踩在这）。
       const params = new URLSearchParams(location.search);
-      state.autoRun = params.get('run') === '1';
+      if (batch.length || state.working || state.sourceId) return;
       const auto = params.get('s');
       if (!auto) return;
-      const hit = state.samples.find((x) => x.id === auto);
-      if (hit) choose(`sample:${hit.id}`, hit.title);
+      const hit = samples.find((x) => x.id === auto);
+      if (hit) {
+        state.autoRun = params.get('run') === '1';
+        choose(`sample:${hit.id}`, hit.title);
+      }
     })
     .catch((e) => toast(e.message, true));
   refreshStatus();
 
   const fileInput = $('#file');
-  fileInput.addEventListener('change', (e) => uploadFile(e.target.files[0]));
+  fileInput.addEventListener('change', () => {
+    const files = Array.from(fileInput.files);
+    fileInput.value = '';
+    uploadFiles(files);
+  });
 
   const drop = $('#drop');
   ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => {
@@ -741,8 +774,7 @@ function init() {
     e.preventDefault(); drop.classList.remove('over');
   }));
   drop.addEventListener('drop', (e) => {
-    const f = e.dataTransfer.files && e.dataTransfer.files[0];
-    if (f) uploadFile(f);
+    uploadFiles(Array.from(e.dataTransfer.files));
   });
 
   $('#method').addEventListener('change', (e) => {
@@ -751,6 +783,7 @@ function init() {
       mosaic: '马赛克：用于文字区域；人脸区域会自动改用实心遮盖。',
       blur: '模糊：用于文字区域；人脸区域会自动改用实心遮盖。',
     };
+    state.method = e.target.value;
     state.methodNote = notes[e.target.value] || '';
     bumpRevision('遮盖方式已变化，旧复检报告已失效');
     updateHint();
@@ -764,7 +797,7 @@ function init() {
 
   const btn = $('#btnManual');
   btn.addEventListener('click', () => {
-    if (!state.sourceId) { toast('先选一张图'); return; }
+    if (!state.detected) { toast('请先完成检测'); return; }
     state.manualMode = !state.manualMode;
     btn.classList.toggle('active', state.manualMode);
     $('#wrap').classList.toggle('adding', state.manualMode);

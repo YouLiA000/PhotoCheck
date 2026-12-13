@@ -136,6 +136,7 @@ h2 { margin: 0 0 2px; font-size: 13px; font-weight: 650; letter-spacing: .3px; }
 /* ---------- 图像舞台 ---------- */
 
 .stage {
+  position: relative;
   display: flex; flex-direction: column; min-width: 0;
   background: var(--surface);
   border: 1px solid var(--line);
@@ -354,3 +355,18 @@ button.primary:not(:disabled):hover { background: #0d635c; }
 #zoomTools { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
 #reviewNote, #coverQr { color: #92400e; background: #fff7ed; padding: 8px; }
 #cleanup { margin-top: 8px; }
+
+#batchList { display: grid; gap: 6px; margin: 12px 0; }
+.batch-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  min-width: 0; padding: 9px 8px; font-size: 12px; cursor: pointer;
+  background: var(--surface); border-radius: 8px; border: 1px solid var(--line);
+}
+.batch-item span, .stage-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stage-head > div { min-width: 0; max-width: 100%; }
+.batch-item small { color: var(--ink-2); flex-shrink: 0; font-size: 11px; }
+.batch-item[aria-current=true], #approve {
+  background: var(--accent-soft); border-color: var(--accent); color: var(--accent);
+}
+#approve, #endBatch { margin-top: 8px; }
+#saveBatch { width: 100%; font-size: 13px; }

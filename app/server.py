@@ -9,7 +9,9 @@ from __future__ import annotations
 import json
 import mimetypes
 import re
+import shutil
 import sys
+import tempfile
 import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -180,12 +182,34 @@ class Handler(BaseHTTPRequestHandler):
         self.head_only = True
         self.do_GET()
 
+    def _download_batch(self, items: list[dict]) -> None:
+        # Finish all checks before sending headers. Close and discard temporary data after sending.
+        with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as stream:
+            if not PROCESS_SLOT.acquire(blocking=False):
+                self._error(HTTPStatus.TOO_MANY_REQUESTS, "请等待当前任务完成")
+                return
+            try:
+                service.write_batch_zip(items, stream)
+            finally:
+                PROCESS_SLOT.release()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", 'attachment; filename="PhotoCheck.zip"')
+            self.send_header("Content-Length", str(stream.tell()))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            stream.seek(0)
+            try:
+                shutil.copyfileobj(stream, self.wfile)
+            except ConnectionError:
+                pass
+
     def do_POST(self) -> None:  # noqa: N802
         if not self._trusted():
             return
         route = urlparse(self.path).path
         try:
-            if route == "/api/upload":
+            if route in {"/api/upload", "/api/analyze-upload"}:
                 length = int(self.headers.get("Content-Length") or 0)
                 if length <= 0:
                     self._error(HTTPStatus.BAD_REQUEST, "空文件")
@@ -194,11 +218,23 @@ class Handler(BaseHTTPRequestHandler):
                     self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "图片超过 40 MB")
                     return
                 payload = self.rfile.read(length)
+                if route == "/api/analyze-upload":
+                    if not PROCESS_SLOT.acquire(blocking=False):
+                        self._error(HTTPStatus.TOO_MANY_REQUESTS, "请等待当前任务完成")
+                        return
+                    try:
+                        result = service.detect_upload(payload)
+                    finally:
+                        PROCESS_SLOT.release()
+                    self._json(result)
+                    return
                 source = service.save_upload("", payload)
                 self._json({"source_id": source})
                 return
             body = self._read_json()
-            if route == "/api/reveal":
+            if route == "/api/batch":
+                self._download_batch(body.get("items", []))
+            elif route == "/api/reveal":
                 folder = service.reveal_in_explorer(body.get("analysis_id"))
                 self._json({"folder": folder})
             elif route in {"/api/process", "/api/detect", "/api/cleanup"}:

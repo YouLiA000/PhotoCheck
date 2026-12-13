@@ -22,11 +22,12 @@ import tempfile
 import threading
 import time
 import uuid
+import zipfile
 from collections import OrderedDict
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 APP_ROOT = Path(__file__).resolve().parent
 VENDOR = APP_ROOT / "vendor"
@@ -348,6 +349,17 @@ def _public_detection(item: dict[str, Any]) -> dict[str, Any]:
         "safe_ssid": details.get("safe_ssid"),
         "decodable": details.get("decodable"),
     }
+
+
+def detect_upload(payload: bytes) -> dict[str, Any]:
+    """Do not leave an untracked original if detection fails."""
+    source_id = save_upload("", payload)
+    source = resolve_source(source_id)
+    try:
+        return detect(source_id)
+    except Exception:
+        source.unlink(missing_ok=True)
+        raise
 
 
 def detect(source_id: str) -> dict[str, Any]:
@@ -798,6 +810,37 @@ def _write_reports(out_dir: Path, report: dict[str, Any], descriptor: dict[str, 
     txt_path = out_dir / "report.txt"
     txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     return {"json": json_path, "txt": txt_path}
+
+
+def write_batch_zip(items: list[dict[str, Any]], stream: BinaryIO) -> None:
+    """Write only reviewed exports, checking the bytes while copying to a temporary ZIP."""
+    if not isinstance(items, list) or not 1 <= len(items) <= SESSION.max_analyses:
+        raise ValueError("请选择本批次中已确认的副本")
+    seen = set()
+    with zipfile.ZipFile(stream, "w") as archive:
+        for index, item in enumerate(items, 1):
+            if not isinstance(item, dict):
+                raise ValueError("无效的批次记录")
+            key = item.get("analysis_id")
+            if not isinstance(key, str) or not key or key in seen:
+                raise ValueError("检测记录为空或重复")
+            seen.add(key)
+            path = SESSION.output(key)
+            report = json.loads(SESSION.report("json", key).read_text(encoding="utf-8"))
+            revision = item.get("revision")
+            if (
+                type(revision) is not int or revision != report.get("plan_revision")
+                or report.get("disposal_state") not in {"passed", "pending", "not_applicable"}
+                or path.suffix.lower() not in UPLOAD_FORMATS.values()
+            ):
+                raise ValueError(f"第 {index} 张副本已过期或未通过，请重新处理")
+            digest = hashlib.sha256()
+            with path.open("rb") as src, archive.open(f"photo-{index:02d}{path.suffix}", "w") as dst:
+                while chunk := src.read(1024 * 1024):
+                    digest.update(chunk)
+                    dst.write(chunk)
+            if not digest.hexdigest() == item.get("sha256") == report["export"]["sha256"]:
+                raise ValueError(f"第 {index} 张副本内容已变化，请重新生成")
 
 
 def output_image(analysis_id: str | None = None) -> Path:

@@ -29,3 +29,24 @@ for (const change of ['revision', 'analysisId']) {
     assert.equal(state.revision, change === 'revision' ? 2 : 1);
   });
 }
+
+test('batch edits revoke only the changed export and keep UI details out of the request', () => {
+  const context = vm.createContext({
+    document: {addEventListener() {}, querySelector() { return {}; }},
+  });
+  vm.runInContext(source, context);
+  vm.runInContext(readFileSync(join(__dirname, '../web/batch.js'), 'utf8'), context);
+  const request = vm.runInContext(`
+    renderBatch = drawOverlay = updateHint = reviewNote = setView = toast = () => {};
+    batch = ['a', 'b'].map(analysisId => ({
+      ...newReview(), analysisId, detected: true, approved: true, title: 'private.jpg',
+      result: {export: {sha256: 'digest'}},
+    }));
+    state = batch[0];
+    state.manual.push({bbox: [1, 2, 3, 4]});
+    bumpRevision('edit');
+    JSON.stringify(approvedExports());
+  `, context);
+  assert.deepEqual(JSON.parse(request), [{analysis_id: 'b', revision: 1, sha256: 'digest'}]);
+  assert.equal(vm.runInContext('batch[1].manual.length', context), 0);
+});

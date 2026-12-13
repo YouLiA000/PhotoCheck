@@ -25,18 +25,25 @@
 
   <!-- 左栏：来源 -->
   <aside class="rail">
-    <section>
+    <section id="batch" hidden>
+      <h2>逐张检查 <span id="batchCount" class="badge"></span></h2>
+      <p class="sub">点开照片后开始检测。逐张查看副本，确认后再一起保存。</p>
+      <div id="batchList"></div>
+      <button id="saveBatch" class="primary" disabled>下载 ZIP</button>
+      <button id="endBatch" class="mini">结束并清除本批次</button>
+    </section>
+    <section id="samplesPanel">
       <h2>示例图库</h2>
       <p class="sub">全部为合成数据，内容虚构</p>
       <div class="gallery" id="gallery"></div>
     </section>
 
-    <section>
+    <section id="uploadPanel">
       <h2>上传照片</h2>
       <label class="drop" id="drop">
-        <input type="file" id="file" accept="image/jpeg,image/png,image/webp,image/bmp" hidden>
+        <input type="file" id="file" multiple accept="image/jpeg,image/png,image/webp,image/bmp" hidden>
         <strong>点这里，或把图片拖进来</strong>
-        <span>JPG / PNG / WebP / BMP，≤ 40 MB</span>
+        <span>最多 8 张，每张 ≤ 40 MB<br>JPG / PNG / WebP / BMP</span>
         <span class="tiny">图片只在本机处理，不会发到任何服务器</span>
       </label>
     </section>
@@ -159,6 +166,7 @@
         <h2>复检报告</h2>
         <span class="state" id="stateBadge">—</span>
       </div>
+      <button id="approve" class="mini" hidden>确认加入 ZIP</button>
       <div class="kv" id="reportKv"></div>
       <div class="checks" id="reportChecks"></div>
       <div class="export" id="reportExport"></div>
@@ -174,5 +182,6 @@
 
 <div class="toast" id="toast"></div>
 <script src="/static/app.js"></script>
+<script src="/static/batch.js"></script>
 </body>
 </html>
