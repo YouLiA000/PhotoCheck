@@ -24,6 +24,9 @@ const state = {
   detected: false,   // 这张图跑过检测没有——决定脚注要不要出现
   analysisId: null,
   revision: 1,
+  zoom: 1,
+  working: false,
+  warnings: [],
   methodNote: '',
 };
 
@@ -49,6 +52,8 @@ function toast(message, isError = false) {
 
 function busy(on, text = '处理中…') {
   const wrap = $('#wrap');
+  state.working = on;
+  $('main').inert = on;
   const old = wrap.querySelector('.loading');
   if (old) old.remove();
   if (!on) return;
@@ -66,9 +71,18 @@ async function refreshStatus() {
     const engine = $('#pillEngine');
     const tools = $('#pillTools');
     const detectors = st.detectors || {};
-    if (st.warm) {
+    if (st.warm_warning && !st.warm) {
+      engine.textContent = '引擎预热失败，请运行自检';
+      engine.className = 'pill warn';
+    } else if (st.warm) {
       engine.textContent = `引擎就绪 · OCR ${detectors.ocr || '?'} / 码 ${detectors.qr || '?'} / 人脸 ${detectors.face || '?'}`;
-      engine.className = 'pill';
+      const limited = ['ocr', 'qr', 'face'].some(k => detectors[k] !== 'ok') ||
+        detectors.qr_backend === 'cv2';
+      if (limited) {
+        engine.textContent = engine.textContent.replace('引擎就绪', '部分能力受限');
+        if (detectors.qr_backend === 'cv2') engine.textContent += ' / 一维条码不可用';
+      }
+      engine.className = limited ? 'pill warn' : 'pill';
     } else {
       engine.textContent = '引擎预热中…';
       engine.className = 'pill muted';
@@ -113,10 +127,28 @@ function markActive(sourceId) {
 /* ---------------- 选图与检测 ---------------- */
 
 async function choose(sourceId, title) {
+  if (state.working) return;
   state.sourceId = sourceId;
+  state.detections = [];
+  state.selected.clear();
+  state.warnings = [];
+  $('#btnProcess').disabled = true;
+  $('#cleanup').hidden = true;
+  $('#placeholder').hidden = false;
+  $('#stageImg').hidden = true;
+  $('#file').value = '';
+  $('#stageImg').removeAttribute('src');
+  $('#overlay').replaceChildren();
+  $('#list').replaceChildren();
+  $('#stageTitle').textContent = title;
+  for (const id of ['stageSub', 'timing', 'metaNote', 'countBadge', 'hintLine']) {
+    $('#' + id).textContent = '';
+  }
+  $('#reviewNote').hidden = true;
   state.title = title || '已上传的照片';
   state.result = null;
   state.manual = [];
+  updateManualTools();
   state.detected = false;
   state.analysisId = null;
   state.revision = 1;
@@ -137,6 +169,9 @@ async function detect() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ source_id: state.sourceId }),
     });
+    if (data.source_id !== state.sourceId) return;
+    state.warnings = data.warnings || [];
+    $('#cleanup').hidden = false;
     state.width = data.width;
     state.height = data.height;
     state.analysisId = data.analysis_id;
@@ -155,12 +190,15 @@ async function detect() {
       .map(([k, v]) => `${k} ${Math.round(v)}ms`).join('　');
 
     renderStage();
+    setView('detect');
+    reviewNote();
     renderList();
     $('#btnProcess').disabled = false;
     updateHint();
     if (state.autoRun) {
       state.autoRun = false;
-      setTimeout(process, 150);
+      const id = data.analysis_id;
+      setTimeout(() => { if (id === state.analysisId) process(); }, 150);
     }
   } catch (err) {
     toast(err.message, true);
@@ -169,11 +207,43 @@ async function detect() {
   }
 }
 
+function reviewNote() {
+  const rep = state.result;
+  const notes = [];
+  const warnings = rep?.warnings || state.warnings;
+  if (warnings.length) {
+    const names = new Set(warnings.map(w => {
+      if (/^face/i.test(w)) return '人脸';
+      if (/^qr/i.test(w)) return '二维码';
+      if (/^ocr/i.test(w)) return '文字';
+      return '部分项目';
+    }));
+    notes.push([...names].join('、') + '检测受限，请人工复核。');
+  }
+  if (rep && rep.qr_probe_status !== 'completed') notes.push('二维码形状检查未完成。');
+  if (rep?.full_recheck?.unplanned_count) notes.push('整图重扫发现计划外项目，请复核。');
+  const n = rep?.undecoded_qr?.length || 0;
+  if (n) notes.push(`橙色虚线标出了 ${n} 处可能未遮盖的二维码，请确认。`);
+  $('#coverQr').hidden = !n;
+  $('#reviewNote').textContent = notes.join(' ');
+  $('#reviewNote').hidden = !notes.length;
+}
+
+function zoomTo(value) {
+  const wrap = $('#wrap');
+  state.zoom = Math.max(1, Math.min(4, value));
+  wrap.style.width = `${state.zoom * 100}%`;
+  wrap.style.maxWidth = `calc(${62 * state.zoom}vh * ${state.width} / ${state.height})`;
+  $('#zoomReset').textContent = `${state.zoom * 100}%`;
+}
+
 function renderStage() {
   const wrap = $('#wrap');
   const img = $('#stageImg');
   wrap.style.aspectRatio = `${state.width} / ${state.height}`;
-  wrap.style.maxWidth = `calc(62vh * ${state.width} / ${state.height})`;
+  wrap.classList.add('ready');
+  zoomTo(1);
+  $('#viewport').scrollTo(0, 0);
   img.src = `/api/source-image?source=${encodeURIComponent(state.sourceId)}&v=${Date.now()}`;
   img.hidden = false;
   $('#placeholder').hidden = true;
@@ -220,6 +290,9 @@ function drawOverlay() {
     const color = on ? riskColor(d.risk) : '#aab1bd';
     addBox(d.bbox, color, !on, on ? subtypeLabel(d) : '');
   });
+  for (const bbox of state.result?.undecoded_qr || []) {
+    addBox(bbox, '#ea580c', true, '疑似二维码').style.pointerEvents = 'none';
+  }
   state.manual.forEach((m, i) => {
     const rect = addBox(m.bbox, '#7c3aed', true, '手动');
     // 点一下直接删掉这个补框：拖歪了不该逼用户清空重来
@@ -229,7 +302,6 @@ function drawOverlay() {
       ev.stopPropagation();
       state.manual.splice(i, 1);
       bumpRevision('补框已变化，旧复检报告已失效');
-      drawOverlay();
       toast('已删除一个补框');
     });
   });
@@ -278,22 +350,32 @@ function renderList() {
 
   state.detections.forEach((d) => {
     const on = state.selected.has(d.id);
-    const el = document.createElement('label');
+    const el = document.createElement('div');
     el.className = `item risk-${d.risk} ${on ? 'on' : 'off'}`;
     const detail = d.masked_preview || d.idcard_check || d.safe_domain || d.safe_ssid || '';
     const extra = d.idcard_check === 'fail' ? '　校验位未通过' : '';
     el.innerHTML = `
-      <input type="checkbox" ${on ? 'checked' : ''}>
-      <div>
+      <input id="choice-${list.childElementCount}" type="checkbox" ${on ? 'checked' : ''}>
+      <label for="choice-${list.childElementCount}">
         <div class="k"><i class="dot"></i>${esc(subtypeLabel(d))}<span style="color:var(--ink-3);font-weight:400"> · 风险 ${d.risk}</span></div>
         <div class="v">${esc(detail)}${esc(extra)}</div>
-      </div>
-      <div></div>`;
+      </label>
+      <button class="mini" type="button">定位</button>`;
+    el.querySelector('button').onclick = () => {
+      setView('detect');
+      const [x, y, w, h] = d.bbox;
+      zoomTo(Math.min(4, Math.max(1, Math.floor(0.65 * Math.min(state.width / w, state.height / h)))));
+      const view = $('#viewport');
+      const wrap = $('#wrap');
+      view.scrollTo(
+        (x + w / 2) * wrap.clientWidth / state.width - view.clientWidth / 2,
+        (y + h / 2) * wrap.clientHeight / state.height - view.clientHeight / 2,
+      );
+    };
     el.querySelector('input').addEventListener('change', (ev) => {
       if (ev.target.checked) state.selected.add(d.id); else state.selected.delete(d.id);
       bumpRevision('处置决定已变化，旧复检报告已失效');
-      renderList(); drawOverlay();
-      updateHint();
+      renderList();
     });
     list.appendChild(el);
   });
@@ -322,6 +404,9 @@ function bumpRevision(message) {
   if (!state.detected) return;
   state.revision += 1;
   invalidateResult(message);
+  drawOverlay();
+  reviewNote();
+  updateHint();
 }
 
 /* ---------------- 手动补框 ---------------- */
@@ -339,7 +424,7 @@ function setupManual() {
   };
 
   wrap.addEventListener('pointerdown', (ev) => {
-    if (!state.manualMode || !state.sourceId) return;
+    if (!state.manualMode || !state.detected || state.working) return;
     ev.preventDefault();
     wrap.setPointerCapture(ev.pointerId);
     start = toNatural(ev);
@@ -359,6 +444,12 @@ function setupManual() {
     preview.setAttribute('width', bbox[2]); preview.setAttribute('height', bbox[3]);
   });
 
+  wrap.addEventListener('pointercancel', () => {
+    start = null;
+    preview?.remove();
+    preview = null;
+  });
+
   wrap.addEventListener('pointerup', (ev) => {
     if (!start) return;
     const [x, y] = toNatural(ev);
@@ -371,7 +462,6 @@ function setupManual() {
     if (bbox[2] < 8 || bbox[3] < 8) return;
     state.manual.push({ bbox, method: $('#method').value });
     bumpRevision('补框已变化，旧复检报告已失效');
-    drawOverlay();
     toast(`已补一个区域（${bbox[2]}×${bbox[3]}），点「生成脱敏副本」才会真的遮住`);
   });
 
@@ -379,7 +469,6 @@ function setupManual() {
     if (!state.manual.length) return;
     state.manual.pop();
     bumpRevision('补框已变化，旧复检报告已失效');
-    drawOverlay();
     toast('已撤销最后一个补框');
   });
 
@@ -388,7 +477,6 @@ function setupManual() {
     if (!n) return;
     state.manual = [];
     bumpRevision('补框已变化，旧复检报告已失效');
-    drawOverlay();
     toast(`已清空 ${n} 个补框`);
   });
 }
@@ -396,7 +484,12 @@ function setupManual() {
 /* ---------------- 生成与报告 ---------------- */
 
 async function process() {
-  if (!state.sourceId) return;
+  if (!state.detected || state.working) return;
+  const { analysisId, revision } = state;
+  invalidateResult('正在重新生成副本');
+  setView('detect');
+  drawOverlay();
+  reviewNote();
   $('#btnProcess').disabled = true;
   busy(true, '正在遮盖、复检并导出（约 5–10 秒）…');
   try {
@@ -412,8 +505,14 @@ async function process() {
         revision: state.revision,
       }),
     });
+    if (analysisId !== state.analysisId || revision !== state.revision ||
+        report.analysis_id !== analysisId || report.plan_revision !== revision) {
+      toast('方案已变化，请重新生成副本', true);
+      return;
+    }
     state.result = report;
-    state.revision = Number(report.plan_revision || state.revision);
+    reviewNote();
+    drawOverlay();
     renderReport(report);
     showAfter(report);
     showCompare(report.output_url);
@@ -449,7 +548,10 @@ function renderReport(rep) {
     ['计划版本', `revision ${rep.plan_revision}`],
     ['逐区域复检', `${rep.checks.length} 项`],
     ['残留', `${(rep.residuals || []).length} 项`],
-    ['全图重扫新增', `${(fr.detections || []).length} 项`],
+    ['全图重扫总检出', `${(fr.detections || []).length} 项`],
+    ['匹配主动保留项', `${fr.retained_count ?? '—'} 项`],
+    ['手动补框', `${rep.manual_regions} 个`],
+    ['二维码形状检查', ({completed: '已完成', failed: '失败', skipped: '未执行'})[rep.qr_probe_status] || '未知'],
     ['计划外残留', `${fr.unplanned_count ?? '—'} 项`],
     ['处理耗时', `${(rep.elapsed_ms / 1000).toFixed(1)} 秒`],
   ];
@@ -485,6 +587,8 @@ function renderReport(rep) {
   const actions = $('#reportActions');
   if (reports.txt) {
     actions.hidden = false;
+    $('#dlImage').href = rep.output_url;
+    $('#dlImage').download = rep.export.name;
     $('#dlTxt').href = reports.txt;
     $('#dlJson').href = reports.json || '#';
     $('#btnReveal').onclick = async () => {
@@ -513,14 +617,14 @@ function showAfter(rep) {
   wrap.style.maxWidth = `calc(66vh * ${state.width} / ${state.height})`;
   $('#afterImg').src = rep.output_url;
 
-  const redact = rep.decisions.redact;
+  const redact = rep.plan_items;
   const missQr = (rep.undecoded_qr || []).length;
   const hasQr = state.detections.some((d) => d.kind === 'qr');
   const cap = $('#afterCap');
   if (missQr) {
     cap.className = 'after-cap warn';
     cap.innerHTML = `<b>注意</b> 有 ${missQr} 处二维码形状的区域没有被盖住`
-      + `（内容解不出，可能是拍屏幕）。请切到「检测」用「手动补框」补上。`;
+      + `（需人工确认）。请切到「检测」用「手动补框」补上。`;
   } else if (!hasQr) {
     // 没有检出码 ≠ 图上没有码。拍屏幕的码解不出，检测器不会报，
     // 这时写"已遮盖 N 处"会给人"全干净了"的错觉，必须把这句话补上。
@@ -554,7 +658,8 @@ function setView(view) {
   if (!state.result && view !== 'detect') view = 'detect';
   state.view = view;
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === view));
-  $('#wrap').hidden = view !== 'detect';
+  $('#viewport').hidden = view !== 'detect';
+  $('#zoomTools').hidden = !state.detected || view !== 'detect';
   $('#afterView').hidden = view !== 'after';
   $('#compare').hidden = view !== 'compare';
 }
@@ -562,13 +667,12 @@ function setView(view) {
 /* ---------------- 上传 ---------------- */
 
 async function uploadFile(file) {
-  if (!file) return;
+  if (!file || state.working) return;
   if (file.size > 40 * 1024 * 1024) { toast('图片超过 40 MB', true); return; }
   busy(true, '正在读取图片…');
   try {
     const res = await fetch('/api/upload', {
       method: 'POST',
-      headers: { 'X-Filename': encodeURIComponent(file.name) },
       body: file,
     });
     const data = await res.json();
@@ -583,7 +687,35 @@ async function uploadFile(file) {
 
 /* ---------------- 初始化 ---------------- */
 
+async function cleanup() {
+  if (!state.analysisId || state.working) return;
+  if (!confirm('清除当前上传副本、临时脱敏图和报告？请先保存需要的文件。原图和已下载的文件不受影响。')) return;
+  busy(true);
+  try {
+    const result = await api('/api/cleanup', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ analysis_id: state.analysisId }),
+    });
+    if (!result.cleared) throw new Error('未能完全清除，请检查本地工作目录');
+    location.replace(location.pathname);
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    busy(false);
+  }
+}
+
 function init() {
+  $('#cleanup').onclick = cleanup;
+  $('#zoomIn').onclick = () => zoomTo(state.zoom + 0.5);
+  $('#zoomOut').onclick = () => zoomTo(state.zoom - 0.5);
+  $('#zoomReset').onclick = () => zoomTo(1);
+  $('#coverQr').onclick = () => {
+    const boxes = state.result?.undecoded_qr || [];
+    if (!boxes.length) return;
+    for (const bbox of boxes) state.manual.push({ bbox, method: 'solid' });
+    bumpRevision('已补框，请重新生成脱敏副本');
+  };
   loadSamples()
     .then(() => {
       // 深链：?s=demo-03 直接打开某个案例。**必须在图库加载完之后**，
@@ -615,7 +747,7 @@ function init() {
 
   $('#method').addEventListener('change', (e) => {
     const notes = {
-      solid: '纯色块：整块覆盖，复检必过。演示首选。',
+      solid: '纯色块：整块覆盖，仍需检查覆盖范围。',
       mosaic: '马赛克：用于文字区域；人脸区域会自动改用实心遮盖。',
       blur: '模糊：用于文字区域；人脸区域会自动改用实心遮盖。',
     };

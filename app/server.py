@@ -194,17 +194,14 @@ class Handler(BaseHTTPRequestHandler):
                     self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "图片超过 40 MB")
                     return
                 payload = self.rfile.read(length)
-                name = self.headers.get("X-Filename") or "upload.jpg"
-                source = service.save_upload(name, payload)
+                source = service.save_upload("", payload)
                 self._json({"source_id": source})
                 return
             body = self._read_json()
-            if route == "/api/detect":
-                self._json(service.detect(str(body.get("source_id") or "")))
-            elif route == "/api/reveal":
+            if route == "/api/reveal":
                 folder = service.reveal_in_explorer(body.get("analysis_id"))
                 self._json({"folder": folder})
-            elif route == "/api/process":
+            elif route in {"/api/process", "/api/detect", "/api/cleanup"}:
                 if not PROCESS_SLOT.acquire(blocking=False):
                     self._error(
                         HTTPStatus.TOO_MANY_REQUESTS,
@@ -212,12 +209,22 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     return
                 try:
+                    if route == "/api/detect":
+                        self._json(service.detect(str(body.get("source_id") or "")))
+                        return
+                    if route == "/api/cleanup":
+                        analysis_id = body.get("analysis_id")
+                        if not isinstance(analysis_id, str) or not analysis_id:
+                            raise ValueError("缺少检测记录")
+                        self._json(service.cleanup_analysis(analysis_id))
+                        return
                     result = service.process(
                         str(body.get("source_id") or ""),
                         [str(x) for x in (body.get("selected_ids") or [])],
                         str(body.get("method") or "solid"),
                         body.get("manual_boxes") or [],
                         str(body.get("analysis_id") or "") or None,
+                        revision=body.get("revision"),
                     )
                 finally:
                     PROCESS_SLOT.release()
@@ -308,11 +315,23 @@ def main(argv: list[str] | None = None) -> int:
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
 
+    stop = threading.Event()
+
+    def sweep() -> None:
+        while not stop.wait(3600):
+            with PROCESS_SLOT:
+                try:
+                    service.purge_stale_work()
+                except (OSError, ValueError) as exc:
+                    _log_exception(exc, "periodic cleanup")
+
+    threading.Thread(target=sweep, name="photocheck-cleanup", daemon=True).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n已退出。")
     finally:
+        stop.set()
         httpd.server_close()
     return 0
 

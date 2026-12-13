@@ -32,6 +32,10 @@ class FakeIngested:
 
 
 class ServiceUploadTests(unittest.TestCase):
+    def test_exiftool_override(self) -> None:
+        with mock.patch.dict(os.environ, {"PHOTOCHECK_EXIFTOOL": __file__}):
+            self.assertEqual(service.exiftool_path(), Path(__file__))
+
     def test_empty_upload_is_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "空"):
             service.save_upload("empty.png", b"")
@@ -56,6 +60,8 @@ class ServiceUploadTests(unittest.TestCase):
             source_id = service.save_upload("mislabeled.jpg", payload.getvalue())
             self.assertTrue(service.resolve_source(source_id).name.endswith(".png"))
 
+            self.assertEqual(len(list(Path(tmp).iterdir())), 1)
+
     def test_stale_work_is_purged_but_recent_work_is_kept(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -63,13 +69,16 @@ class ServiceUploadTests(unittest.TestCase):
             outputs = root / "outputs"
             uploads.mkdir()
             outputs.mkdir()
-            old_upload = uploads / "old.jpg"
-            new_upload = uploads / "new.jpg"
-            old_output = outputs / "run-old"
+            old_upload = uploads / ("a" * 32 + ".jpg")
+            new_upload = uploads / ("b" * 32 + ".jpg")
+            old_output = outputs / "run-abcdef12"
             old_upload.write_bytes(b"old")
             new_upload.write_bytes(b"new")
             old_output.mkdir()
             old_time = time.time() - 48 * 3600
+            unrelated = uploads / "saved.jpg"
+            unrelated.touch()
+            os.utime(unrelated, (old_time, old_time))
             os.utime(old_upload, (old_time, old_time))
             os.utime(old_output, (old_time, old_time))
 
@@ -82,6 +91,26 @@ class ServiceUploadTests(unittest.TestCase):
             self.assertFalse(old_upload.exists())
             self.assertFalse(old_output.exists())
             self.assertTrue(new_upload.exists())
+            self.assertTrue(unrelated.exists())
+
+
+class QrReviewTests(unittest.TestCase):
+    def test_missing_image_is_not_a_clean_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            status, boxes = service._find_uncovered_qr_like(Path(tmp) / "missing.png", {})
+        self.assertEqual((status, boxes), ("failed", []))
+
+    def test_multiple_codes_and_partial_coverage(self) -> None:
+        import numpy as np
+        import cv2
+
+        quad = np.array([[0, 0], [30, 0], [30, 30], [0, 30]])
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(cv2, "QRCodeDetector") as factory:
+            path = Path(tmp) / "测试.png"
+            Image.new("RGB", (100, 100)).save(path)
+            factory.return_value.detectMulti.return_value = (True, np.array([quad, quad + 50]))
+            plan = {"items": [{"bbox": [0, 0, 4, 4]}, {"bbox": [50, 50, 30, 30]}]}
+            self.assertEqual(service._find_uncovered_qr_like(path, plan), ("completed", [[0, 0, 30, 30]]))
 
 
 class ServiceAnalysisTests(unittest.TestCase):
@@ -174,6 +203,23 @@ class ServiceAnalysisTests(unittest.TestCase):
         self.assertEqual(service.SESSION.allocate_revision("analysis-rev", "first"), 1)
         self.assertEqual(service.SESSION.allocate_revision("analysis-rev", "first"), 1)
         self.assertEqual(service.SESSION.allocate_revision("analysis-rev", "second"), 2)
+
+        with self.assertRaisesRegex(RuntimeError, "不一致"):
+            service.SESSION.accept_revision("analysis-rev", 2, "other")
+        service.SESSION.accept_revision("analysis-rev", 3, "third")
+        self.assertEqual(service.SESSION.allocate_revision("analysis-rev", "third"), 3)
+
+    def test_cleanup_only_removes_current_work(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(service, "UPLOADS", Path(tmp)):
+            source = Path(tmp) / "copy.jpg"
+            source.touch()
+            original = Path(tmp) / "original.jpg"
+            original.touch()
+            service.SESSION.add(service.Analysis("one", "upload:one", source, {}, (), {}, ()))
+            self.assertTrue(service.cleanup_analysis("one")["cleared"])
+            self.assertFalse(source.exists())
+            self.assertTrue(original.exists())
+            self.assertFalse(service.cleanup_analysis("one")["cleared"])
 
     def test_analysis_ids_isolate_processing_and_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

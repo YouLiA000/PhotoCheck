@@ -346,3 +346,11 @@ button.primary:not(:disabled):hover { background: #0d635c; }
 .stage-tools .tab.act { border-color: #d9c7f5; color: #6d28d9; }
 .stage-tools .tab.act:hover { background: #f5f0ff; border-color: #7c3aed; }
 .stage-tools .tab.has { border-color: #7c3aed; color: #6d28d9; background: #f7f2ff; }
+
+.stage-head, .stage-tools { flex-wrap: wrap; }
+#viewport { overflow: auto; max-height: 65vh; }
+#wrap.ready { min-height: 0; touch-action: pan-x pan-y; }
+#wrap.adding { touch-action: none; }
+#zoomTools { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+#reviewNote, #coverQr { color: #92400e; background: #fff7ed; padding: 8px; }
+#cleanup { margin-top: 8px; }
