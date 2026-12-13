@@ -19,6 +19,9 @@ function newReview() {
     detections: [],
     selected: new Set(),
     manual: [],
+    undo: [],
+    redo: [],
+    activeBox: -1,
     result: null,
     view: 'detect',
     autoRun: false,
@@ -140,7 +143,6 @@ function resetView() {
   $('#stageImg').hidden = true;
   $('#method').value = state.method;
   state.manualMode = false;
-  $('#btnManual').classList.remove('active');
   $('#wrap').classList.remove('adding');
   for (const id of ['stageImg', 'cmpBefore', 'cmpAfter', 'afterImg']) {
     $('#' + id).removeAttribute('src');
@@ -152,6 +154,7 @@ function resetView() {
     $('#' + id).textContent = '';
   }
   $('#reviewNote').hidden = true;
+  $('#listNote').hidden = true;
   $('#report').hidden = true;
   $('#tabs').hidden = true;
   updateManualTools();
@@ -289,10 +292,10 @@ function drawOverlay() {
     rect.setAttribute('width', w); rect.setAttribute('height', h);
     rect.setAttribute('fill', 'none');
     rect.setAttribute('stroke', color);
-    rect.setAttribute('stroke-width', Math.max(2, 3 * scale));
+    rect.setAttribute('stroke-width', 2);
     rect.setAttribute('vector-effect', 'non-scaling-stroke');
     rect.setAttribute('rx', 4 * scale);
-    if (dashed) rect.setAttribute('stroke-dasharray', `${8 * scale} ${5 * scale}`);
+    if (dashed) rect.setAttribute('stroke-dasharray', '7 4');
     svg.appendChild(rect);
     if (label) {
       const t = document.createElementNS(ns, 'text');
@@ -304,6 +307,7 @@ function drawOverlay() {
       t.setAttribute('paint-order', 'stroke');
       t.setAttribute('stroke', '#fff');
       t.setAttribute('stroke-width', 4 * scale);
+      t.style.pointerEvents = 'none';
       t.textContent = label;
       svg.appendChild(t);
     }
@@ -318,29 +322,8 @@ function drawOverlay() {
   for (const bbox of state.result?.undecoded_qr || []) {
     addBox(bbox, '#ea580c', true, '疑似二维码').style.pointerEvents = 'none';
   }
-  state.manual.forEach((m, i) => {
-    const rect = addBox(m.bbox, '#7c3aed', true, '手动');
-    // 点一下直接删掉这个补框：拖歪了不该逼用户清空重来
-    rect.style.cursor = 'pointer';
-    rect.addEventListener('pointerdown', (ev) => ev.stopPropagation());
-    rect.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      state.manual.splice(i, 1);
-      bumpRevision('补框已变化，旧复检报告已失效');
-      toast('已删除一个补框');
-    });
-  });
+  drawManualBoxes(svg, addBox);
   updateManualTools();
-}
-
-/* 补框相关的按钮只在有补框时出现——平时不占位置 */
-function updateManualTools() {
-  const n = state.manual.length;
-  $('#btnUndo').hidden = !n;
-  $('#btnClearManual').hidden = !n;
-  const btn = $('#btnManual');
-  btn.textContent = n ? `手动补框 · ${n}` : '手动补框';
-  btn.classList.toggle('has', !!n);
 }
 
 function riskColor(risk) {
@@ -409,11 +392,11 @@ function renderList() {
 function updateHint() {
   const total = state.detections.length;
   const chosen = state.selected.size;
-  const choice = chosen === total
+  const choice = !total ? '没有自动检出的处置项，仍会清除元数据。' : chosen === total
     ? `全部 ${total} 项将被擦除；元数据始终整图清除。`
     : `擦除 ${chosen} 项、保留 ${total - chosen} 项；元数据始终整图清除。`;
   const note = state.methodNote ? `${state.methodNote}　` : '';
-  $('#hintLine').textContent = `${note}${choice}　计划版本 ${state.revision}。`;
+  $('#hintLine').textContent = `${note}${choice}　手动补框 ${state.manual.length} 个。计划版本 ${state.revision}。`;
 }
 
 function invalidateResult(message) {
@@ -434,78 +417,6 @@ function bumpRevision(message) {
   drawOverlay();
   reviewNote();
   updateHint();
-}
-
-/* ---------------- 手动补框 ---------------- */
-
-function setupManual() {
-  const wrap = $('#wrap');
-  let start = null;
-  let preview = null;
-
-  const toNatural = (ev) => {
-    const rect = wrap.getBoundingClientRect();
-    const x = (ev.clientX - rect.left) / rect.width * state.width;
-    const y = (ev.clientY - rect.top) / rect.height * state.height;
-    return [Math.max(0, Math.min(state.width, x)), Math.max(0, Math.min(state.height, y))];
-  };
-
-  wrap.addEventListener('pointerdown', (ev) => {
-    if (!state.manualMode || !state.detected || state.working) return;
-    ev.preventDefault();
-    wrap.setPointerCapture(ev.pointerId);
-    start = toNatural(ev);
-    preview = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-    preview.setAttribute('fill', 'rgba(124,58,237,.12)');
-    preview.setAttribute('stroke', '#7c3aed');
-    preview.setAttribute('stroke-dasharray', '6 4');
-    preview.setAttribute('vector-effect', 'non-scaling-stroke');
-    $('#overlay').appendChild(preview);
-  });
-
-  wrap.addEventListener('pointermove', (ev) => {
-    if (!start || !preview) return;
-    const [x, y] = toNatural(ev);
-    const bbox = [Math.min(start[0], x), Math.min(start[1], y), Math.abs(x - start[0]), Math.abs(y - start[1])];
-    preview.setAttribute('x', bbox[0]); preview.setAttribute('y', bbox[1]);
-    preview.setAttribute('width', bbox[2]); preview.setAttribute('height', bbox[3]);
-  });
-
-  wrap.addEventListener('pointercancel', () => {
-    start = null;
-    preview?.remove();
-    preview = null;
-  });
-
-  wrap.addEventListener('pointerup', (ev) => {
-    if (!start) return;
-    const [x, y] = toNatural(ev);
-    const bbox = [
-      Math.round(Math.min(start[0], x)), Math.round(Math.min(start[1], y)),
-      Math.round(Math.abs(x - start[0])), Math.round(Math.abs(y - start[1])),
-    ];
-    start = null;
-    if (preview) { preview.remove(); preview = null; }
-    if (bbox[2] < 8 || bbox[3] < 8) return;
-    state.manual.push({ bbox, method: $('#method').value });
-    bumpRevision('补框已变化，旧复检报告已失效');
-    toast(`已补一个区域（${bbox[2]}×${bbox[3]}），点「生成脱敏副本」才会真的遮住`);
-  });
-
-  $('#btnUndo').addEventListener('click', () => {
-    if (!state.manual.length) return;
-    state.manual.pop();
-    bumpRevision('补框已变化，旧复检报告已失效');
-    toast('已撤销最后一个补框');
-  });
-
-  $('#btnClearManual').addEventListener('click', () => {
-    const n = state.manual.length;
-    if (!n) return;
-    state.manual = [];
-    bumpRevision('补框已变化，旧复检报告已失效');
-    toast(`已清空 ${n} 个补框`);
-  });
 }
 
 /* ---------------- 生成与报告 ---------------- */
@@ -685,7 +596,8 @@ function applyClip(percent) {
 function setView(view) {
   if (!state.result && view !== 'detect') view = 'detect';
   state.view = view;
-  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === view));
+  updateManualTools();
+  document.querySelectorAll('.tab[data-view]').forEach((t) => t.classList.toggle('active', t.dataset.view === view));
   $('#viewport').hidden = view !== 'detect';
   $('#zoomTools').hidden = !state.detected || view !== 'detect';
   $('#afterView').hidden = view !== 'after';
@@ -739,8 +651,8 @@ function init() {
   $('#coverQr').onclick = () => {
     const boxes = state.result?.undecoded_qr || [];
     if (!boxes.length) return;
-    for (const bbox of boxes) state.manual.push({ bbox, method: 'solid' });
-    bumpRevision('已补框，请重新生成脱敏副本');
+    editManual([...state.manual, ...boxes.map(bbox => ({bbox, method: 'solid'}))]);
+    toast('已补框，请重新生成脱敏副本');
   };
   loadSamples()
     .then((samples) => {
@@ -791,18 +703,8 @@ function init() {
   $('#btnProcess').addEventListener('click', process);
   $('#cmpRange').addEventListener('input', (e) => applyClip(Number(e.target.value)));
 
-  document.querySelectorAll('.tab').forEach((t) => {
+  document.querySelectorAll('.tab[data-view]').forEach((t) => {
     t.addEventListener('click', () => setView(t.dataset.view));
-  });
-
-  const btn = $('#btnManual');
-  btn.addEventListener('click', () => {
-    if (!state.detected) { toast('请先完成检测'); return; }
-    state.manualMode = !state.manualMode;
-    btn.classList.toggle('active', state.manualMode);
-    $('#wrap').classList.toggle('adding', state.manualMode);
-    setView('detect');
-    toast(state.manualMode ? '已开启：在图上拖出要遮盖的区域' : '已关闭手动补框');
   });
 
   setupManual();

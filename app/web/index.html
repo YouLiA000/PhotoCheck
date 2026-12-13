@@ -69,7 +69,8 @@
       </div>
       <div class="stage-tools">
         <button class="tab" id="btnManual" title="开启后在图上拖一个矩形，补检测漏掉的区域">手动补框</button>
-        <button class="tab act" id="btnUndo" title="撤销最后一个补框" hidden>撤销</button>
+        <button class="tab act" id="btnUndo" title="撤销补框编辑（Ctrl+Z）" hidden>撤销</button>
+        <button class="tab act" id="btnRedo" title="重做补框编辑（Ctrl+Y）" hidden>重做</button>
         <button class="tab act" id="btnClearManual" title="清空全部补框（切图也会清空）" hidden>清空</button>
         <div class="tabs" id="tabs" hidden>
           <button class="tab active" data-view="detect">检测</button>
@@ -80,6 +81,10 @@
     </div>
 
     <div id="reviewNote" class="list-note" role="status" hidden></div>
+    <div id="manualTools" hidden>
+      <span>空白处拖出新框，拖框内移动，拖角点缩放。手动框使用实心遮盖。</span>
+      <button class="mini" id="deleteBox" hidden>删除选中框</button>
+    </div>
     <div id="viewport">
     <div class="canvas-wrap" id="wrap">
       <img id="stageImg" alt="" hidden>
@@ -149,7 +154,7 @@
 
     <section class="controls">
       <label class="row">
-        <span>遮盖方式</span>
+        <span>自动项遮盖方式</span>
         <select id="method">
           <option value="solid">纯色块（最稳）</option>
           <option value="blur">高斯模糊（人脸自动实心）</option>
@@ -183,5 +188,6 @@
 <div class="toast" id="toast"></div>
 <script src="/static/app.js"></script>
 <script src="/static/batch.js"></script>
+<script src="/static/manual.js"></script>
 </body>
 </html>

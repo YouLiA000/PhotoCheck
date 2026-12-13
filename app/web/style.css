@@ -370,3 +370,9 @@ button.primary:not(:disabled):hover { background: #0d635c; }
 }
 #approve, #endBatch { margin-top: 8px; }
 #saveBatch { width: 100%; font-size: 13px; }
+
+#manualTools {
+  display: flex; align-items: center; gap: 8px; justify-content: space-between;
+  margin-top: 8px; color: #6d28d9; font-size: 12px;
+}
+#deleteBox { flex-shrink: 0; color: #6d28d9; }

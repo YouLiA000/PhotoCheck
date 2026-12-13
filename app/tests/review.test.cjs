@@ -50,3 +50,36 @@ test('batch edits revoke only the changed export and keep UI details out of the 
   assert.deepEqual(JSON.parse(request), [{analysis_id: 'b', revision: 1, sha256: 'digest'}]);
   assert.equal(vm.runInContext('batch[1].manual.length', context), 0);
 });
+
+test('manual gestures stay in the image and resize around the opposite corner', () => {
+  const context = vm.createContext({});
+  vm.runInContext(readFileSync(join(__dirname, '../web/manual.js'), 'utf8'), context);
+  const drag = {start: [20, 30], original: [20, 30, 40, 10]};
+  const box = (gesture, end) => Array.from(context.dragBox(gesture, end, 100, 80));
+  assert.deepEqual(box(drag, [100, 80]), [60, 70, 40, 10]);
+  assert.deepEqual(box({...drag, corner: 'nw'}, [70, 45]), [57, 37, 3, 3]);
+  assert.deepEqual(box({...drag, corner: 'se'}, [90, 75]), [20, 30, 80, 50]);
+  assert.deepEqual(box({start: [80, 60]}, [15, 25]), [15, 25, 65, 35]);
+});
+
+test('undo/redo restores boxes, advances revisions and drops redo after new edits', () => {
+  const context = vm.createContext({document: {addEventListener() {}}});
+  vm.runInContext(source, context);
+  vm.runInContext(readFileSync(join(__dirname, '../web/manual.js'), 'utf8'), context);
+  const state = vm.runInContext(`
+    state.detected = true;
+    drawOverlay = reviewNote = updateHint = () => {};
+    editManual([{bbox: [1, 2, 3, 4], method: 'solid'}]);
+    editManual([]);
+    stepManual(true);
+    state
+  `, context);
+  assert.equal(state.manual.length, 1);
+  assert.equal(state.revision, 4);
+  context.stepManual(false);
+  assert.equal(state.manual.length, 0);
+  context.stepManual(true);
+  context.editManual([]);
+  assert.equal(state.redo.length, 0);
+  assert.equal(state.revision, 7);
+});
