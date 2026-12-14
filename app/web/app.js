@@ -248,8 +248,12 @@ function reviewNote() {
     }));
     notes.push([...names].join('、') + '检测受限，请人工复核。');
   }
-  if (rep && rep.qr_probe_status !== 'completed') notes.push('二维码形状检查未完成。');
-  if (rep?.full_recheck?.unplanned_count) notes.push('整图重扫发现计划外项目，请复核。');
+  if (rep && rep.qr_probe_status !== 'completed') notes.push('二维码形状检查未完成，请重新生成副本后再打包。');
+  if (rep?.full_recheck?.unplanned?.some(item => item.kind === 'qr')) {
+    notes.push('整图重扫发现计划外二维码，请补框后重新生成。');
+  } else if (rep?.full_recheck?.unplanned_count) {
+    notes.push('整图重扫发现计划外项目，请复核。');
+  }
   const n = rep?.undecoded_qr?.length || 0;
   if (n) notes.push(`橙色虚线标出了 ${n} 处可能未遮盖的二维码，请确认。`);
   $('#coverQr').hidden = !n;
@@ -624,22 +628,46 @@ async function uploadFiles(files) {
 
 /* ---------------- 初始化 ---------------- */
 
-async function cleanup() {
-  if (!state.analysisId || state.working) return;
-  if (!confirm('清除当前上传副本、临时脱敏图和报告？请先保存需要的文件。原图和已下载的文件不受影响。')) return;
-  busy(true);
+// Once cleanup starts, some previews may no longer exist. Keep only failed
+// IDs in the retry action and never leave the page until every removal succeeds.
+async function clearReviews(ids) {
+  if (state.working) return;
+  const retry = $('#retryCleanup');
+  retry.disabled = true;
+  busy(true, '正在清理本机文件…');
+  const pending = [];
   try {
-    const result = await api('/api/cleanup', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ analysis_id: state.analysisId }),
-    });
-    if (!result.cleared) throw new Error('未能完全清除，请检查本地工作目录');
-    location.replace(location.pathname);
-  } catch (err) {
-    toast(err.message, true);
+    for (const analysis_id of ids) {
+      try {
+        const result = await api('/api/cleanup', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({analysis_id}),
+        });
+        if (!result.cleared && !result.already_cleared) pending.push(analysis_id);
+      } catch {
+        pending.push(analysis_id);
+      }
+    }
   } finally {
     busy(false);
+    retry.disabled = false;
   }
+  if (!pending.length) {
+    location.replace(location.pathname);
+    return;
+  }
+  $('main').hidden = true;
+  $('#cleanupRetry').hidden = false;
+  $('#cleanupMessage').textContent =
+    `还有 ${pending.length} 条记录未确认清除。请关闭占用文件的程序，检查本地服务后重试。请勿刷新页面。`;
+  retry.onclick = () => clearReviews(pending);
+  retry.focus();
+}
+
+function cleanup() {
+  if (!state.analysisId || state.working) return;
+  if (!confirm('清除当前上传副本、临时脱敏图和报告？请先保存需要的文件。原图和已下载的文件不受影响。')) return;
+  return clearReviews([state.analysisId]);
 }
 
 function init() {

@@ -40,7 +40,7 @@ test('batch edits revoke only the changed export and keep UI details out of the 
     renderBatch = drawOverlay = updateHint = reviewNote = setView = toast = () => {};
     batch = ['a', 'b'].map(analysisId => ({
       ...newReview(), analysisId, detected: true, approved: true, title: 'private.jpg',
-      result: {export: {sha256: 'digest'}},
+      result: {export: {sha256: 'digest'}, disposal_state: 'passed', qr_probe_status: 'completed', undecoded_qr: []},
     }));
     state = batch[0];
     state.manual.push({bbox: [1, 2, 3, 4]});
@@ -82,4 +82,47 @@ test('undo/redo restores boxes, advances revisions and drops redo after new edit
   context.editManual([]);
   assert.equal(state.redo.length, 0);
   assert.equal(state.revision, 7);
+});
+
+test('blocked QR reviews cannot be approved or sent to the ZIP endpoint', () => {
+  const context = vm.createContext({});
+  vm.runInContext(readFileSync(join(__dirname, '../web/batch.js'), 'utf8'), context);
+  const base = {disposal_state: 'passed', qr_probe_status: 'completed', undecoded_qr: []};
+  for (const change of [
+    {qr_probe_status: 'failed'}, {qr_probe_status: 'skipped'},
+    {undecoded_qr: [[1, 2, 3, 4]]}, {disposal_state: 'failed'},
+    {full_recheck: {unplanned: [{kind: 'qr'}]}},
+  ]) {
+    context.batch = [{approved: true, result: {...base, ...change}}];
+    assert.equal(context.canApprove(context.batch[0].result), false);
+    assert.equal(context.approvedExports().length, 0);
+  }
+  assert.equal(context.canApprove({...base, disposal_state: 'pending'}), true);
+});
+
+test('cleanup stays on page and retries only outstanding records', async () => {
+  const elements = {};
+  let redirects = 0;
+  const calls = [];
+  const context = vm.createContext({
+    document: {addEventListener() {}, querySelector(id) { return elements[id] ??= {focus() {}}; }},
+    location: {replace() { redirects++; }}, confirm: () => true,
+  });
+  vm.runInContext(source, context);
+  vm.runInContext(readFileSync(join(__dirname, '../web/batch.js'), 'utf8'), context);
+  vm.runInContext("busy = on => {state.working = on}; batch = ['a','b','c'].map(analysisId => ({analysisId}));", context);
+  context.api = async (_, options) => {
+    calls.push(JSON.parse(options.body).analysis_id);
+    if (calls.length === 2) return {cleared: false};
+    if (calls.length === 3) throw new Error('lost response');
+    if (calls.length === 5) return {cleared: false, already_cleared: true};
+    return {cleared: true};
+  };
+  await context.endBatch();
+  assert.equal(redirects, 0);
+  assert.equal(elements['#cleanupRetry'].hidden, false);
+  assert.equal(elements['#retryCleanup'].disabled, false);
+  await elements['#retryCleanup'].onclick();
+  assert.deepEqual(calls, ['a', 'b', 'c', 'b', 'c']);
+  assert.equal(redirects, 1);
 });

@@ -26,6 +26,7 @@ class BatchExportTests(unittest.TestCase):
             digest = hashlib.sha256(output.read_bytes()).hexdigest()
             report = self.root / f"{key}.json"
             report.write_text(json.dumps({
+                "qr_probe_status": "completed", "undecoded_qr": [],
                 "export": {"sha256": digest}, "plan_revision": 3, "disposal_state": "passed",
             }), encoding="utf-8")
             session.outputs[key] = output
@@ -63,6 +64,17 @@ class BatchExportTests(unittest.TestCase):
         path.write_text(json.dumps(report), encoding="utf-8")
         with self.assertRaises(ValueError):
             service.write_batch_zip(self.items, BytesIO())
+
+    def test_zip_rechecks_qr_evidence_even_if_old_report_says_passed(self):
+        path = self.root / "first.json"
+        report = json.loads(path.read_text(encoding="utf-8"))
+        for evidence in (
+            {"qr_probe_status": "failed"}, {"qr_probe_status": "skipped"},
+            {"undecoded_qr": [[1, 2, 3, 4]]}, {"full_recheck": {"unplanned": [{"kind": "qr"}]}},
+        ):
+            path.write_text(json.dumps({**report, **evidence}), encoding="utf-8")
+            with self.subTest(evidence=evidence), self.assertRaises(ValueError):
+                service.write_batch_zip(self.items, BytesIO())
 
     def test_failed_detection_removes_upload(self):
         source = (service.SAMPLES_DIR / "demo-01.jpg").read_bytes()
