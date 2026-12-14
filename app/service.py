@@ -22,11 +22,12 @@ import tempfile
 import threading
 import time
 import uuid
+import zipfile
 from collections import OrderedDict
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 APP_ROOT = Path(__file__).resolve().parent
 VENDOR = APP_ROOT / "vendor"
@@ -71,7 +72,16 @@ def exiftool_path() -> Path | None:
     opens so the prerequisite can be diagnosed, but detection, export, and
     metadata verification cannot complete without this executable.
     """
-    return find_bundled_exiftool(APP_ROOT.parent)
+    from photocheck.core.metadata import MetadataScanError, resolve_exiftool
+
+    if not os.environ.get("PHOTOCHECK_EXIFTOOL"):
+        bundled = find_bundled_exiftool(APP_ROOT.parent)
+        if bundled is not None:
+            return bundled
+    try:
+        return resolve_exiftool()
+    except MetadataScanError:
+        return None
 
 
 _EXIFTOOL = exiftool_path()
@@ -102,30 +112,22 @@ class Session:
         self.reports: dict[str, dict[str, Path]] = {}
         self.latest_revisions: dict[str, int] = {}
         self.decision_fingerprints: dict[str, str] = {}
+        # Remember successful removals briefly so a lost HTTP response can be retried.
+        self.cleared_ids: OrderedDict[str, None] = OrderedDict()
         self.last_analysis_id: str | None = None
         self.warm = False
         self.warm_warning: str | None = None
 
     def add(self, analysis: Analysis) -> None:
-        evicted_analysis: Analysis | None = None
-        evicted_output: Path | None = None
         with self.lock:
+            if analysis.id not in self.analyses and len(self.analyses) >= self.max_analyses:
+                oldest = next(iter(self.analyses))
+                if not self._cleanup_locked(oldest):
+                    raise RuntimeError("旧任务清理失败，请关闭占用文件的程序后重试")
+            self.cleared_ids.pop(analysis.id, None)
             self.analyses[analysis.id] = analysis
             self.analyses.move_to_end(analysis.id)
             self.last_analysis_id = analysis.id
-            while len(self.analyses) > self.max_analyses:
-                expired_id, evicted_analysis = self.analyses.popitem(last=False)
-                evicted_output = self.outputs.pop(expired_id, None)
-                self.reports.pop(expired_id, None)
-                self.latest_revisions.pop(expired_id, None)
-                self.decision_fingerprints.pop(expired_id, None)
-        if evicted_output is not None:
-            _remove_output_dir(evicted_output.parent)
-        if evicted_analysis is not None and evicted_analysis.source_id.startswith("upload:"):
-            source = evicted_analysis.path
-            if _is_within(source, UPLOADS):
-                source.unlink(missing_ok=True)
-                source.with_suffix(".name").unlink(missing_ok=True)
 
     def get(self, source_id: str, analysis_id: str | None = None) -> Analysis:
         with self.lock:
@@ -149,7 +151,7 @@ class Session:
                 raise RuntimeError("检测记录已过期，请重新检测")
             self.reports[analysis_id] = files
 
-    def accept_revision(self, analysis_id: str, revision: int) -> None:
+    def accept_revision(self, analysis_id: str, revision: int, fingerprint: str) -> None:
         """Reject a plan older than one already processed for this analysis."""
 
         with self.lock:
@@ -161,6 +163,9 @@ class Session:
                     f"计划版本已过期：当前请求 revision={revision}，"
                     f"已处理到 revision={previous}"
                 )
+            if revision == previous and self.decision_fingerprints.get(analysis_id) != fingerprint:
+                raise RuntimeError("同一版本的处置方案不一致，请更新版本")
+            self.decision_fingerprints[analysis_id] = fingerprint
             self.latest_revisions[analysis_id] = revision
 
     def allocate_revision(self, analysis_id: str, fingerprint: str) -> int:
@@ -197,27 +202,53 @@ class Session:
             raise FileNotFoundError("这张图的脱敏副本尚未生成，请先生成")
         return path
 
-    def invalidate_results(self, analysis_id: str) -> Path | None:
-        """Drop the current output/report before a new plan is processed."""
-
+    def invalidate_results(self, analysis_id: str) -> None:
+        """Never lose the path to an old run if a file is still in use."""
         with self.lock:
             self.reports.pop(analysis_id, None)
-            return self.outputs.pop(analysis_id, None)
+            output = self.outputs.get(analysis_id)
+            if output is not None and not _remove_output_dir(output.parent):
+                raise RuntimeError("上次导出清理失败，请关闭占用文件的程序后重试")
+            self.outputs.pop(analysis_id, None)
 
-    def discard(self, analysis_id: str) -> tuple[Analysis | None, Path | None]:
+    def cleanup(self, analysis_id: str) -> dict[str, bool]:
         with self.lock:
-            analysis = self.analyses.pop(analysis_id, None)
-            output = self.outputs.pop(analysis_id, None)
-            self.reports.pop(analysis_id, None)
-            self.latest_revisions.pop(analysis_id, None)
-            self.decision_fingerprints.pop(analysis_id, None)
-            if self.last_analysis_id == analysis_id:
-                self.last_analysis_id = next(reversed(self.analyses), None)
-        return analysis, output
+            if analysis_id not in self.analyses:
+                return {"cleared": False, "already_cleared": analysis_id in self.cleared_ids}
+            return {"cleared": self._cleanup_locked(analysis_id)}
+
+    def _cleanup_locked(self, analysis_id: str) -> bool:
+        """Keep every lookup until all files are gone, including on partial failure."""
+        analysis = self.analyses[analysis_id]
+        output = self.outputs.get(analysis_id)
+        try:
+            if output is not None and not _remove_output_dir(output.parent):
+                return False
+            if analysis.source_id.startswith("upload:"):
+                source = analysis.path
+                if not _is_within(source, UPLOADS):
+                    return False
+                source.unlink(missing_ok=True)
+                source.with_suffix(".name").unlink(missing_ok=True)
+        except OSError:
+            return False
+
+        self.analyses.pop(analysis_id)
+        self.outputs.pop(analysis_id, None)
+        self.reports.pop(analysis_id, None)
+        self.latest_revisions.pop(analysis_id, None)
+        self.decision_fingerprints.pop(analysis_id, None)
+        if self.last_analysis_id == analysis_id:
+            self.last_analysis_id = next(reversed(self.analyses), None)
+        self.cleared_ids[analysis_id] = None
+        if len(self.cleared_ids) > 2 * self.max_analyses:
+            self.cleared_ids.popitem(last=False)
+        return True
 
     def clear(self) -> None:
         with self.lock:
             self.analyses.clear()
+            self.cleared_ids.clear()
             self.outputs.clear()
             self.reports.clear()
             self.latest_revisions.clear()
@@ -308,7 +339,7 @@ def save_upload(filename: str, payload: bytes) -> str:
     key = uuid.uuid4().hex
     suffix = UPLOAD_FORMATS[image_format]
     (UPLOADS / f"{key}{suffix}").write_bytes(payload)
-    (UPLOADS / f"{key}.name").write_text(Path(filename or "upload").name, encoding="utf-8")
+    # 兼容旧调用签名，但不保存用户的原始文件名。
     return f"upload:{key}"
 
 
@@ -336,6 +367,17 @@ def _public_detection(item: dict[str, Any]) -> dict[str, Any]:
         "safe_ssid": details.get("safe_ssid"),
         "decodable": details.get("decodable"),
     }
+
+
+def detect_upload(payload: bytes) -> dict[str, Any]:
+    """Do not leave an untracked original if detection fails."""
+    source_id = save_upload("", payload)
+    source = resolve_source(source_id)
+    try:
+        return detect(source_id)
+    except Exception:
+        source.unlink(missing_ok=True)
+        raise
 
 
 def detect(source_id: str) -> dict[str, Any]:
@@ -509,42 +551,38 @@ def _prepare_redaction_boxes(
 
 
 def _overlap_ratio(a: list[int], b: list[int]) -> float:
-    """交集面积 / 较小者面积。用于判断"这块有没有被计划覆盖"。"""
+    """以待检查码区为分母，避免小补框遮住一角就被算成覆盖。"""
     x1, y1 = max(a[0], b[0]), max(a[1], b[1])
     x2 = min(a[0] + a[2], b[0] + b[2])
     y2 = min(a[1] + a[3], b[1] + b[3])
     if x2 <= x1 or y2 <= y1:
         return 0.0
     inter = (x2 - x1) * (y2 - y1)
-    return inter / max(1, min(a[2] * a[3], b[2] * b[3]))
+    return inter / max(1, a[2] * a[3])
 
 
-def _find_uncovered_qr_like(output_path: Path, plan: dict[str, Any]) -> list[list[int]]:
-    """在导出图上找「有二维码形状、但计划没盖到」的区域。
-
-    **为什么需要这一步**：屏幕翻拍的二维码常常解不出内容（摩尔纹破坏模块采样），
-    于是检测器不会把它报成 Detection —— 导出的图里就留着一个完好的二维码，
-    而报告写着"通过"。用户看一眼就知道不对劲，信任直接没了。
-
-    这里只做**形状检测**（``detect`` 不解码），所以能把"我知道那儿有个码，
-    但我读不出它是什么"这种情况抓出来，明确告诉用户："这块我没盖，你自己补一下。"
-
-    解不出的码本来就不该被报成"已处理"。宁可承认没盖，也不能假装通过。
-    """
+def _find_uncovered_qr_like(output_path: Path, plan: dict[str, Any]) -> tuple[str, list[list[int]]]:
+    """独立检查码形。探测失败不能当成没有发现二维码。"""
     try:
         import cv2
-    except Exception:  # noqa: BLE001 - OpenCV 缺失时跳过，不影响主流程
-        return []
-    image = cv2.imread(str(output_path), cv2.IMREAD_GRAYSCALE)
-    if image is None:
-        return []
-    detector = cv2.QRCodeDetector()
+        import numpy as np
+    except ImportError:
+        return "skipped", []
     try:
-        ok, points = detector.detect(image)
-    except Exception:  # noqa: BLE001
-        return []
-    if not ok or points is None:
-        return []
+        # imdecode avoids Windows narrow-character paths.
+        image = cv2.imdecode(np.fromfile(output_path, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+        if image is None:
+            return "failed", []
+        detector = cv2.QRCodeDetector()
+        ok, points = detector.detectMulti(image)
+        if not ok:
+            ok, points = detector.detect(image)
+    except (OSError, ValueError, cv2.error):
+        return "failed", []
+    if not ok:
+        return "completed", []
+    if points is None or not points.size or points.size % 8 or not np.isfinite(points).all():
+        return "failed", []
     covered = [item["bbox"] for item in plan.get("items", []) if item.get("bbox")]
     found: list[list[int]] = []
     for quad in points.reshape(-1, 4, 2):
@@ -552,11 +590,45 @@ def _find_uncovered_qr_like(output_path: Path, plan: dict[str, Any]) -> list[lis
         ys = [float(p[1]) for p in quad]
         box = [int(min(xs)), int(min(ys)), int(max(xs) - min(xs)), int(max(ys) - min(ys))]
         if box[2] <= 0 or box[3] <= 0:
-            continue
-        if any(_overlap_ratio(box, c) >= 0.6 for c in covered):
+            return "failed", found
+        if any(_overlap_ratio(box, c) >= 0.95 for c in covered):
             continue
         found.append(box)
-    return found[:3]
+    return "completed", found
+
+
+def _qr_review_state(report: dict[str, Any]) -> str:
+    """Combine uncovered shapes with QR hits outside the retained detections."""
+    recheck = report.get("full_recheck") or {}
+    if report.get("undecoded_qr") or any(
+        item.get("kind") == "qr" for item in recheck.get("unplanned", [])
+    ):
+        return "failed"
+    if report.get("qr_probe_status") != "completed" or report.get("undecoded_qr") != []:
+        return "pending"
+    return "passed"
+
+
+def _finalize_verification(
+    verification: dict[str, Any], full_recheck: dict[str, Any] | None,
+    qr_status: str, qr_boxes: list[list[int]],
+) -> dict[str, Any]:
+    """Aggregate the app report without fabricating a region in the v4 plan."""
+    report = {
+        "checks": verification.get("checks", []),
+        "residuals": verification.get("residuals", []),
+        "full_recheck": full_recheck,
+        "qr_probe_status": qr_status,
+        "undecoded_qr": qr_boxes,
+    }
+    state = verification.get("disposal_state")
+    qr_state = _qr_review_state(report)
+    if qr_state == "failed" or state not in {"passed", "pending", "not_applicable"}:
+        state = "failed"
+    elif qr_state == "pending":
+        state = "pending"
+    report["disposal_state"] = state
+    return report
 
 
 def process(
@@ -579,21 +651,19 @@ def process(
         raise ValueError("revision 必须是大于等于 1 的整数")
 
     analysis = SESSION.get(source_id, analysis_id)
+    fingerprint_payload = {
+        "selected_ids": sorted(selected_ids),
+        "method": method,
+        "manual_boxes": manual_boxes or [],
+    }
+    fingerprint = hashlib.sha256(
+        json.dumps(fingerprint_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
     if revision is None:
-        fingerprint_payload = {
-            "selected_ids": sorted(selected_ids),
-            "method": method,
-            "manual_boxes": manual_boxes or [],
-        }
-        fingerprint = hashlib.sha256(
-            json.dumps(fingerprint_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
-        ).hexdigest()
         revision = SESSION.allocate_revision(analysis.id, fingerprint)
     else:
-        SESSION.accept_revision(analysis.id, revision)
-    stale_output = SESSION.invalidate_results(analysis.id)
-    if stale_output is not None:
-        _remove_output_dir(stale_output.parent)
+        SESSION.accept_revision(analysis.id, revision, fingerprint)
+    SESSION.invalidate_results(analysis.id)
     descriptor = copy.deepcopy(analysis.descriptor)
     detections = copy.deepcopy(list(analysis.detections))
     path = analysis.path
@@ -655,13 +725,13 @@ def process(
     previous_output = SESSION.set_output(analysis.id, output)
     if previous_output is not None and previous_output.parent != output.parent:
         _remove_output_dir(previous_output.parent)
-    verification = result.verification or {}
+    qr_status, qr_boxes = _find_uncovered_qr_like(output, plan)
+    verification = _finalize_verification(
+        result.verification or {}, result.full_recheck, qr_status, qr_boxes
+    )
     report = {
         "analysis_id": analysis.id,
-        "disposal_state": verification.get("disposal_state"),
-        "checks": verification.get("checks", []),
-        "residuals": verification.get("residuals", []),
-        "full_recheck": result.full_recheck,
+        **verification,
         "export": {
             "name": output.name,
             "sha256": result.export.output_sha256,
@@ -685,10 +755,7 @@ def process(
         "manual_regions": len(manual_regions),
         "plan_revision": plan["revision"],
         "elapsed_ms": round(elapsed),
-        "warnings": list((result.full_recheck or {}).get("warnings", [])),
-        # 导出图上「有码形但没盖」的区域：检测器解不出的码不会进 Detection，
-        # 只靠复检发现不了，必须单独扫一遍（见函数注释）
-        "undecoded_qr": _find_uncovered_qr_like(output, plan),
+        "warnings": [*analysis.warnings, *(result.full_recheck or {}).get("warnings", [])],
         "output_path": str(output),
         "output_url": f"/api/output-image?analysis={analysis.id}&v={int(time.time() * 1000)}",
         "exiftool": _EXIFTOOL is not None,
@@ -709,7 +776,13 @@ def _write_reports(out_dir: Path, report: dict[str, Any], descriptor: dict[str, 
     作为投诉证据），别人才可能核对"擦了什么、验到哪一步"。只存在浏览器里的数字，
     关掉窗口就没了。
     """
-    payload = dict(report)
+    # Only portable evidence belongs in shared reports. Keep local paths in memory.
+    fields = (
+        "disposal_state", "checks", "residuals", "full_recheck", "export",
+        "plan_items", "plan_regions", "decisions", "manual_regions", "plan_revision",
+        "elapsed_ms", "warnings", "qr_probe_status", "undecoded_qr", "exiftool",
+    )
+    payload = {key: report[key] for key in fields if key in report}
     payload["image"] = {
         "image_id": descriptor.get("image_id"),
         "width": descriptor.get("width"),
@@ -761,12 +834,19 @@ def _write_reports(out_dir: Path, report: dict[str, Any], descriptor: dict[str, 
         "",
         "整图重扫",
         "-" * 40,
-        f"  新增检出 {len(fr.get('detections') or [])} 项　"
+        f"  总检出 {len(fr.get('detections') or [])} 项　"
+        f"主动保留匹配 {fr.get('retained_count', 0)} 项　"
         f"计划外残留 {fr.get('unplanned_count', '—')} 项",
         f"  残留明细 {len(payload.get('residuals') or [])} 项",
     ]
+    if any(item.get("kind") == "qr" for item in fr.get("unplanned", [])):
+        lines.append("  整图重扫发现计划外二维码，请补框后重新生成。")
+    if payload.get("qr_probe_status") in {"failed", "skipped"}:
+        lines.append("  二维码形状检查未完成，请人工检查整图。")
+    if payload.get("warnings"):
+        lines.append(f"  检测器有 {len(payload['warnings'])} 条提示，请人工复核。")
     if payload.get("undecoded_qr"):
-        lines.append(f"  ⚠ 有 {len(payload['undecoded_qr'])} 处二维码形状未被遮盖（内容解不出）")
+        lines.append(f"  ⚠ 有 {len(payload['undecoded_qr'])} 处二维码形状未被遮盖（需人工确认）")
     lines += [
         "",
         "导出",
@@ -781,6 +861,38 @@ def _write_reports(out_dir: Path, report: dict[str, Any], descriptor: dict[str, 
     txt_path = out_dir / "report.txt"
     txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     return {"json": json_path, "txt": txt_path}
+
+
+def write_batch_zip(items: list[dict[str, Any]], stream: BinaryIO) -> None:
+    """Write only reviewed exports, checking the bytes while copying to a temporary ZIP."""
+    if not isinstance(items, list) or not 1 <= len(items) <= SESSION.max_analyses:
+        raise ValueError("请选择本批次中已确认的副本")
+    seen = set()
+    with zipfile.ZipFile(stream, "w") as archive:
+        for index, item in enumerate(items, 1):
+            if not isinstance(item, dict):
+                raise ValueError("无效的批次记录")
+            key = item.get("analysis_id")
+            if not isinstance(key, str) or not key or key in seen:
+                raise ValueError("检测记录为空或重复")
+            seen.add(key)
+            path = SESSION.output(key)
+            report = json.loads(SESSION.report("json", key).read_text(encoding="utf-8"))
+            revision = item.get("revision")
+            if (
+                type(revision) is not int or revision != report.get("plan_revision")
+                or report.get("disposal_state") not in {"passed", "pending", "not_applicable"}
+                or _qr_review_state(report) != "passed"
+                or path.suffix.lower() not in UPLOAD_FORMATS.values()
+            ):
+                raise ValueError(f"第 {index} 张副本已过期或未通过，请重新处理")
+            digest = hashlib.sha256()
+            with path.open("rb") as src, archive.open(f"photo-{index:02d}{path.suffix}", "w") as dst:
+                while chunk := src.read(1024 * 1024):
+                    digest.update(chunk)
+                    dst.write(chunk)
+            if not digest.hexdigest() == item.get("sha256") == report["export"]["sha256"]:
+                raise ValueError(f"第 {index} 张副本内容已变化，请重新生成")
 
 
 def output_image(analysis_id: str | None = None) -> Path:
@@ -813,32 +925,28 @@ def _is_within(path: Path, root: Path) -> bool:
 
 
 def _remove_output_dir(directory: Path) -> bool:
-    """Remove one superseded run directory after its replacement succeeds."""
-
-    if (
-        directory.exists()
-        and directory != OUTPUTS
-        and _is_within(directory, OUTPUTS)
-    ):
-        shutil.rmtree(directory, ignore_errors=True)
-        return not directory.exists()
+    """A retry may find an already removed directory after an upload deletion failed."""
+    if directory == OUTPUTS or not _is_within(directory, OUTPUTS):
+        return False
+    try:
+        shutil.rmtree(directory)
+    except FileNotFoundError:
+        # A missing child during rmtree does not imply the parent was removed.
+        pass
+    except OSError:
+        return False
+    try:
+        directory.stat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
     return False
 
 
 def cleanup_analysis(analysis_id: str) -> dict[str, bool]:
     """清除一次任务的上传副本与导出目录，绝不触碰原图或示例。"""
-    analysis, output = SESSION.discard(analysis_id)
-    cleared_output = False
-    cleared_upload = False
-    if output is not None:
-        cleared_output = _remove_output_dir(output.parent)
-    if analysis is not None and analysis.source_id.startswith("upload:"):
-        source = analysis.path
-        if _is_within(source, UPLOADS):
-            source.unlink(missing_ok=True)
-            source.with_suffix(".name").unlink(missing_ok=True)
-            cleared_upload = not source.exists()
-    return {"cleared": cleared_output or cleared_upload}
+    return SESSION.cleanup(analysis_id)
 
 
 def purge_stale_work(max_age_hours: int = 24) -> int:
@@ -859,6 +967,13 @@ def purge_stale_work(max_age_hours: int = 24) -> int:
             continue
         for child in base.iterdir():
             try:
+                if base == UPLOADS:
+                    if not child.is_file() or not re.fullmatch(
+                        r"[0-9a-f]{32}\.(jpg|png|webp|bmp|name)", child.name
+                    ):
+                        continue
+                elif not child.is_dir() or not re.fullmatch(r"run-[0-9a-f]{8}", child.name):
+                    continue
                 if not _is_within(child, base) or child == base:
                     continue
                 if child.stat().st_mtime >= cutoff:

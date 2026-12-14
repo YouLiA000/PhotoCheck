@@ -82,6 +82,23 @@ class ReportFiles(unittest.TestCase):
         self.assertEqual(payload["export"]["sha256"], "deadbeef")
         self.assertIn("generated_at", payload)
 
+    def test_portable_reports_omit_paths_and_distinguish_retained_hits(self) -> None:
+        report = sample_report(
+            output_path="local-only/file.jpg", output_url="/api/private", future_field="local-only",
+            qr_probe_status="failed", full_recheck={
+                "detections": [{}], "retained_count": 1, "unplanned_count": 0,
+            },
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            files = service._write_reports(Path(tmp), report, {"image_id": "i", "width": 9, "height": 9})
+            for path in files.values():
+                content = path.read_text(encoding="utf-8")
+                self.assertNotIn("local-only", content)
+                self.assertNotIn("/api/private", content)
+            text = files["txt"].read_text(encoding="utf-8")
+        self.assertIn("主动保留匹配 1 项", text)
+        self.assertIn("二维码形状检查未完成", text)
+
     def test_state_label_is_chinese(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             files = service._write_reports(
