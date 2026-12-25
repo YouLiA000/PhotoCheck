@@ -19,6 +19,7 @@ class ProcessConcurrencyTests(unittest.TestCase):
         first_status: list[int] = []
 
         def slow_process(*args, **kwargs):
+            self.assertEqual(kwargs["revision"], 7)
             started.set()
             release.wait(3)
             return {"ok": True}
@@ -38,7 +39,7 @@ class ProcessConcurrencyTests(unittest.TestCase):
                         connection.request(
                             "POST",
                             "/api/process",
-                            body=json.dumps({"source_id": "sample:one"}),
+                            body=json.dumps({"source_id": "sample:one", "revision": 7}),
                             headers={"Content-Type": "application/json"},
                         )
                         first_status.append(connection.getresponse().status)

@@ -1,0 +1,87 @@
+"""Batch downloads contain verified generated images only."""
+
+import hashlib
+import json
+import tempfile
+import unittest
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from app import service
+
+
+class BatchExportTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        session = service.Session()
+        self.enterContext(patch.object(service, "SESSION", session))
+        self.items = []
+        for key in ("first", "second"):
+            output = self.root / f"{key}.jpg"
+            output.write_bytes(key.encode())
+            digest = hashlib.sha256(output.read_bytes()).hexdigest()
+            report = self.root / f"{key}.json"
+            report.write_text(json.dumps({
+                "qr_probe_status": "completed", "undecoded_qr": [],
+                "export": {"sha256": digest}, "plan_revision": 3, "disposal_state": "passed",
+            }), encoding="utf-8")
+            session.outputs[key] = output
+            session.reports[key] = {"json": report}
+            self.items.append({"analysis_id": key, "revision": 3, "sha256": digest})
+
+    def test_only_selected_outputs_in_review_order(self):
+        data = BytesIO()
+        service.write_batch_zip(self.items[::-1], data)
+        with ZipFile(data) as archive:
+            self.assertEqual(archive.namelist(), ["photo-01.jpg", "photo-02.jpg"])
+            self.assertEqual(archive.read("photo-01.jpg"), b"second")
+            self.assertEqual(archive.read("photo-02.jpg"), b"first")
+
+    def test_invalid_selections_rejected(self):
+        first = self.items[0]
+        for items in ([], [first, first], [first] * 9, [{}], [None],
+                      [dict(first, revision=2)], [dict(first, sha256="stale")]):
+            with self.subTest(items=items), self.assertRaises(ValueError):
+                service.write_batch_zip(items, BytesIO())
+
+    def test_changed_or_missing_output_aborts_whole_batch(self):
+        path = self.root / "second.jpg"
+        path.write_bytes(b"modified")
+        with self.assertRaises(ValueError):
+            service.write_batch_zip(self.items, BytesIO())
+        path.unlink()
+        with self.assertRaises(FileNotFoundError):
+            service.write_batch_zip(self.items, BytesIO())
+
+    def test_failed_review_is_excluded(self):
+        path = self.root / "first.json"
+        report = json.loads(path.read_text(encoding="utf-8"))
+        report["disposal_state"] = "failed"
+        path.write_text(json.dumps(report), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            service.write_batch_zip(self.items, BytesIO())
+
+    def test_zip_rechecks_qr_evidence_even_if_old_report_says_passed(self):
+        path = self.root / "first.json"
+        report = json.loads(path.read_text(encoding="utf-8"))
+        for evidence in (
+            {"qr_probe_status": "failed"}, {"qr_probe_status": "skipped"},
+            {"undecoded_qr": [[1, 2, 3, 4]]}, {"full_recheck": {"unplanned": [{"kind": "qr"}]}},
+        ):
+            path.write_text(json.dumps({**report, **evidence}), encoding="utf-8")
+            with self.subTest(evidence=evidence), self.assertRaises(ValueError):
+                service.write_batch_zip(self.items, BytesIO())
+
+    def test_failed_detection_removes_upload(self):
+        source = (service.SAMPLES_DIR / "demo-01.jpg").read_bytes()
+        with patch.object(service, "UPLOADS", self.root), patch.object(
+            service, "detect", side_effect=RuntimeError
+        ):
+            before = set(self.root.iterdir())
+            with self.assertRaises(RuntimeError):
+                service.detect_upload(source)
+            self.assertEqual(before, set(self.root.iterdir()))

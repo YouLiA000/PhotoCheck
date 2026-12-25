@@ -9,7 +9,9 @@ from __future__ import annotations
 import json
 import mimetypes
 import re
+import shutil
 import sys
+import tempfile
 import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -180,12 +182,34 @@ class Handler(BaseHTTPRequestHandler):
         self.head_only = True
         self.do_GET()
 
+    def _download_batch(self, items: list[dict]) -> None:
+        # Finish all checks before sending headers. Close and discard temporary data after sending.
+        with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as stream:
+            if not PROCESS_SLOT.acquire(blocking=False):
+                self._error(HTTPStatus.TOO_MANY_REQUESTS, "请等待当前任务完成")
+                return
+            try:
+                service.write_batch_zip(items, stream)
+            finally:
+                PROCESS_SLOT.release()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", 'attachment; filename="PhotoCheck.zip"')
+            self.send_header("Content-Length", str(stream.tell()))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            stream.seek(0)
+            try:
+                shutil.copyfileobj(stream, self.wfile)
+            except ConnectionError:
+                pass
+
     def do_POST(self) -> None:  # noqa: N802
         if not self._trusted():
             return
         route = urlparse(self.path).path
         try:
-            if route == "/api/upload":
+            if route in {"/api/upload", "/api/analyze-upload"}:
                 length = int(self.headers.get("Content-Length") or 0)
                 if length <= 0:
                     self._error(HTTPStatus.BAD_REQUEST, "空文件")
@@ -194,17 +218,26 @@ class Handler(BaseHTTPRequestHandler):
                     self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "图片超过 40 MB")
                     return
                 payload = self.rfile.read(length)
-                name = self.headers.get("X-Filename") or "upload.jpg"
-                source = service.save_upload(name, payload)
+                if route == "/api/analyze-upload":
+                    if not PROCESS_SLOT.acquire(blocking=False):
+                        self._error(HTTPStatus.TOO_MANY_REQUESTS, "请等待当前任务完成")
+                        return
+                    try:
+                        result = service.detect_upload(payload)
+                    finally:
+                        PROCESS_SLOT.release()
+                    self._json(result)
+                    return
+                source = service.save_upload("", payload)
                 self._json({"source_id": source})
                 return
             body = self._read_json()
-            if route == "/api/detect":
-                self._json(service.detect(str(body.get("source_id") or "")))
+            if route == "/api/batch":
+                self._download_batch(body.get("items", []))
             elif route == "/api/reveal":
                 folder = service.reveal_in_explorer(body.get("analysis_id"))
                 self._json({"folder": folder})
-            elif route == "/api/process":
+            elif route in {"/api/process", "/api/detect", "/api/cleanup"}:
                 if not PROCESS_SLOT.acquire(blocking=False):
                     self._error(
                         HTTPStatus.TOO_MANY_REQUESTS,
@@ -212,12 +245,22 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     return
                 try:
+                    if route == "/api/detect":
+                        self._json(service.detect(str(body.get("source_id") or "")))
+                        return
+                    if route == "/api/cleanup":
+                        analysis_id = body.get("analysis_id")
+                        if not isinstance(analysis_id, str) or not analysis_id:
+                            raise ValueError("缺少检测记录")
+                        self._json(service.cleanup_analysis(analysis_id))
+                        return
                     result = service.process(
                         str(body.get("source_id") or ""),
                         [str(x) for x in (body.get("selected_ids") or [])],
                         str(body.get("method") or "solid"),
                         body.get("manual_boxes") or [],
                         str(body.get("analysis_id") or "") or None,
+                        revision=body.get("revision"),
                     )
                 finally:
                     PROCESS_SLOT.release()
@@ -308,11 +351,23 @@ def main(argv: list[str] | None = None) -> int:
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
 
+    stop = threading.Event()
+
+    def sweep() -> None:
+        while not stop.wait(3600):
+            with PROCESS_SLOT:
+                try:
+                    service.purge_stale_work()
+                except (OSError, ValueError) as exc:
+                    _log_exception(exc, "periodic cleanup")
+
+    threading.Thread(target=sweep, name="photocheck-cleanup", daemon=True).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n已退出。")
     finally:
+        stop.set()
         httpd.server_close()
     return 0
 

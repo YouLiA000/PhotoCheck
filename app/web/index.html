@@ -21,22 +21,34 @@
   </div>
 </header>
 
+<section id="cleanupRetry" role="alert" hidden>
+  <h2>本机文件尚未全部清除</h2>
+  <p id="cleanupMessage"></p>
+  <button class="primary" id="retryCleanup">重试清理</button>
+</section>
 <main class="layout">
 
   <!-- 左栏：来源 -->
   <aside class="rail">
-    <section>
+    <section id="batch" hidden>
+      <h2>逐张检查 <span id="batchCount" class="badge"></span></h2>
+      <p class="sub">点开照片后开始检测。逐张查看副本，确认后再一起保存。</p>
+      <div id="batchList"></div>
+      <button id="saveBatch" class="primary" disabled>下载 ZIP</button>
+      <button id="endBatch" class="mini">结束并清除本批次</button>
+    </section>
+    <section id="samplesPanel">
       <h2>示例图库</h2>
       <p class="sub">全部为合成数据，内容虚构</p>
       <div class="gallery" id="gallery"></div>
     </section>
 
-    <section>
+    <section id="uploadPanel">
       <h2>上传照片</h2>
       <label class="drop" id="drop">
-        <input type="file" id="file" accept="image/jpeg,image/png,image/webp,image/bmp" hidden>
+        <input type="file" id="file" multiple accept="image/jpeg,image/png,image/webp,image/bmp" hidden>
         <strong>点这里，或把图片拖进来</strong>
-        <span>JPG / PNG / WebP / BMP，≤ 40 MB</span>
+        <span>最多 8 张，每张 ≤ 40 MB<br>JPG / PNG / WebP / BMP</span>
         <span class="tiny">图片只在本机处理，不会发到任何服务器</span>
       </label>
     </section>
@@ -62,7 +74,8 @@
       </div>
       <div class="stage-tools">
         <button class="tab" id="btnManual" title="开启后在图上拖一个矩形，补检测漏掉的区域">手动补框</button>
-        <button class="tab act" id="btnUndo" title="撤销最后一个补框" hidden>撤销</button>
+        <button class="tab act" id="btnUndo" title="撤销补框编辑（Ctrl+Z）" hidden>撤销</button>
+        <button class="tab act" id="btnRedo" title="重做补框编辑（Ctrl+Y）" hidden>重做</button>
         <button class="tab act" id="btnClearManual" title="清空全部补框（切图也会清空）" hidden>清空</button>
         <div class="tabs" id="tabs" hidden>
           <button class="tab active" data-view="detect">检测</button>
@@ -72,6 +85,12 @@
       </div>
     </div>
 
+    <div id="reviewNote" class="list-note" role="status" hidden></div>
+    <div id="manualTools" hidden>
+      <span>空白处拖出新框，拖框内移动，拖角点缩放。手动框使用实心遮盖。</span>
+      <button class="mini" id="deleteBox" hidden>删除选中框</button>
+    </div>
+    <div id="viewport">
     <div class="canvas-wrap" id="wrap">
       <img id="stageImg" alt="" hidden>
       <svg id="overlay" preserveAspectRatio="none"></svg>
@@ -81,6 +100,13 @@
       </div>
     </div>
 
+    </div>
+    <div id="zoomTools" hidden>
+      <button class="mini" id="zoomOut" aria-label="缩小">−</button>
+      <button class="mini" id="zoomReset" title="恢复适应窗口">100%</button>
+      <button class="mini" id="zoomIn" aria-label="放大">＋</button>
+      <button class="mini" id="coverQr" hidden>实心补框所有橙色虚线码区</button>
+    </div>
     <!-- 处理后整图：生成完默认看这个。第一眼必须看到"该盖的都盖住了" -->
     <div class="after" id="afterView" hidden>
       <div class="after-cap" id="afterCap"></div>
@@ -133,7 +159,7 @@
 
     <section class="controls">
       <label class="row">
-        <span>遮盖方式</span>
+        <span>自动项遮盖方式</span>
         <select id="method">
           <option value="solid">纯色块（最稳）</option>
           <option value="blur">高斯模糊（人脸自动实心）</option>
@@ -141,6 +167,7 @@
         </select>
       </label>
       <button class="primary" id="btnProcess" disabled>生成脱敏副本</button>
+      <button class="mini" id="cleanup" hidden>清除本次记录</button>
       <p class="hint-line" id="hintLine">勾选 = 擦掉，取消 = 保留；元数据始终整图清除。</p>
     </section>
 
@@ -149,10 +176,12 @@
         <h2>复检报告</h2>
         <span class="state" id="stateBadge">—</span>
       </div>
+      <button id="approve" class="mini" hidden>确认加入 ZIP</button>
       <div class="kv" id="reportKv"></div>
       <div class="checks" id="reportChecks"></div>
       <div class="export" id="reportExport"></div>
       <div class="report-actions" id="reportActions" hidden>
+        <a class="mini" id="dlImage" download>保存脱敏图</a>
         <a class="mini" id="dlTxt" download>下载报告（TXT）</a>
         <a class="mini" id="dlJson" download>JSON</a>
         <button class="mini" id="btnReveal" type="button">在文件夹中显示</button>
@@ -163,5 +192,7 @@
 
 <div class="toast" id="toast"></div>
 <script src="/static/app.js"></script>
+<script src="/static/batch.js"></script>
+<script src="/static/manual.js"></script>
 </body>
 </html>

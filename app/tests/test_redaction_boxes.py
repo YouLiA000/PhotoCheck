@@ -90,6 +90,32 @@ class MergeDuplicateBoxes(unittest.TestCase):
         out = service._prepare_redaction_boxes([meta], self.w, self.h)
         self.assertIsNone(out[0]["bbox"])
 
+    def test_adjacent_qr_codes_are_never_merged(self):
+        """二维码是独立整体目标，相邻两枚不能合成一框（否则单独处理会误遮另一枚）。"""
+        left = {"id": "q1", "kind": "qr", "subtype": "qr_unknown", "bbox": [53, 53, 198, 198]}
+        right = {"id": "q2", "kind": "qr", "subtype": "qr_unknown", "bbox": [317, 53, 198, 198]}
+        out = service._prepare_redaction_boxes([left, right], 568, 304)
+        self.assertNotEqual(out[0]["bbox"], out[1]["bbox"])
+        self.assertLess(out[0]["bbox"][0] + out[0]["bbox"][2], out[1]["bbox"][0])
+        self.assertGreaterEqual(out[0]["bbox"][3], 198)
+        self.assertGreaterEqual(out[1]["bbox"][3], 198)
+
+    def test_adjacent_same_subtype_qr_with_identical_mask_is_never_merged(self):
+        """即使掩码相同（两枚同款码），二维码也不适用碎片合并。"""
+        left = {
+            "id": "q1", "kind": "qr", "subtype": "qr_link", "bbox": [53, 53, 198, 198],
+            "details": {"masked_preview": "qr/qr_link"},
+        }
+        right = dict(left, id="q2", bbox=[317, 53, 198, 198])
+        out = service._prepare_redaction_boxes([left, right], 568, 304)
+        self.assertNotEqual(out[0]["bbox"], out[1]["bbox"])
+
+    def test_face_regions_are_never_merged(self):
+        left = {"id": "f1", "kind": "face", "subtype": "face_region", "bbox": [100, 100, 80, 80]}
+        right = {"id": "f2", "kind": "face", "subtype": "face_region", "bbox": [190, 100, 80, 80]}
+        out = service._prepare_redaction_boxes([left, right], 568, 304)
+        self.assertNotEqual(out[0]["bbox"], out[1]["bbox"])
+
 
 if __name__ == "__main__":
     unittest.main()
