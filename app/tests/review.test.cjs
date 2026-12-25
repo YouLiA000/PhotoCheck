@@ -98,6 +98,7 @@ test('blocked QR reviews cannot be approved or sent to the ZIP endpoint', () => 
     assert.equal(context.approvedExports().length, 0);
   }
   assert.equal(context.canApprove({...base, disposal_state: 'pending'}), true);
+  assert.equal(context.canApprove({...base, disposal_state: 'not_applicable'}), true);
 });
 
 test('cleanup stays on page and retries only outstanding records', async () => {

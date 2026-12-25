@@ -27,7 +27,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Iterable, Mapping
 
 APP_ROOT = Path(__file__).resolve().parent
 VENDOR = APP_ROOT / "vendor"
@@ -36,6 +36,7 @@ if str(VENDOR) not in sys.path:
 
 from photocheck.contract import build_redaction_plan  # noqa: E402
 from photocheck.core import find_bundled_exiftool, ingest_image, process_and_export  # noqa: E402
+from photocheck.core.full_recheck import IOU_MATCH_THRESHOLD  # noqa: E402
 from photocheck.detectors import analyze_a  # noqa: E402
 
 SAMPLES_DIR = APP_ROOT / "samples"
@@ -561,8 +562,47 @@ def _overlap_ratio(a: list[int], b: list[int]) -> float:
     return inter / max(1, a[2] * a[3])
 
 
-def _find_uncovered_qr_like(output_path: Path, plan: dict[str, Any]) -> tuple[str, list[list[int]]]:
-    """独立检查码形。探测失败不能当成没有发现二维码。"""
+def _bbox_iou(a: list[int], b: list[int]) -> float:
+    """交并比，与整图重扫 retained 匹配使用同一口径。"""
+    if a[2] <= 0 or a[3] <= 0 or b[2] <= 0 or b[3] <= 0:
+        return 0.0
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2 = min(a[0] + a[2], b[0] + b[2])
+    y2 = min(a[1] + a[3], b[1] + b[3])
+    inter = max(0, x2 - x1) * max(0, y2 - y1)
+    if not inter:
+        return 0.0
+    union = a[2] * a[3] + b[2] * b[3] - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _retained_qr_boxes(
+    detections: Iterable[Mapping[str, Any]],
+    decisions: Iterable[Mapping[str, Any]],
+) -> list[list[int]]:
+    """提取被当前 retain Decision 明确保留的二维码区域。"""
+    detection_by_id = {det["id"]: det for det in detections if det.get("id")}
+    boxes: list[list[int]] = []
+    for decision in decisions:
+        if decision.get("action") != "retain":
+            continue
+        det = detection_by_id.get(decision.get("finding_id"))
+        if not det or det.get("kind") != "qr":
+            continue
+        bbox = det.get("bbox")
+        if isinstance(bbox, list) and len(bbox) == 4 and bbox[2] > 0 and bbox[3] > 0:
+            boxes.append(list(bbox))
+    return boxes
+
+
+def _find_uncovered_qr_like(
+    output_path: Path,
+    plan: dict[str, Any],
+    *,
+    detections: Iterable[Mapping[str, Any]] = (),
+    decisions: Iterable[Mapping[str, Any]] = (),
+) -> tuple[str, list[list[int]]]:
+    """独立检查码形。探测失败不能当成没有发现二维码；主动保留的码区不算残留。"""
     try:
         import cv2
         import numpy as np
@@ -584,6 +624,7 @@ def _find_uncovered_qr_like(output_path: Path, plan: dict[str, Any]) -> tuple[st
     if points is None or not points.size or points.size % 8 or not np.isfinite(points).all():
         return "failed", []
     covered = [item["bbox"] for item in plan.get("items", []) if item.get("bbox")]
+    retained = _retained_qr_boxes(detections, decisions)
     found: list[list[int]] = []
     for quad in points.reshape(-1, 4, 2):
         xs = [float(p[0]) for p in quad]
@@ -592,6 +633,8 @@ def _find_uncovered_qr_like(output_path: Path, plan: dict[str, Any]) -> tuple[st
         if box[2] <= 0 or box[3] <= 0:
             return "failed", found
         if any(_overlap_ratio(box, c) >= 0.95 for c in covered):
+            continue
+        if any(_bbox_iou(box, r) >= IOU_MATCH_THRESHOLD for r in retained):
             continue
         found.append(box)
     return "completed", found
@@ -725,7 +768,9 @@ def process(
     previous_output = SESSION.set_output(analysis.id, output)
     if previous_output is not None and previous_output.parent != output.parent:
         _remove_output_dir(previous_output.parent)
-    qr_status, qr_boxes = _find_uncovered_qr_like(output, plan)
+    qr_status, qr_boxes = _find_uncovered_qr_like(
+        output, plan, detections=detections, decisions=decisions
+    )
     verification = _finalize_verification(
         result.verification or {}, result.full_recheck, qr_status, qr_boxes
     )

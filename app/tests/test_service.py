@@ -112,6 +112,54 @@ class QrReviewTests(unittest.TestCase):
             plan = {"items": [{"bbox": [0, 0, 4, 4]}, {"bbox": [50, 50, 30, 30]}]}
             self.assertEqual(service._find_uncovered_qr_like(path, plan), ("completed", [[0, 0, 30, 30]]))
 
+    def test_retained_qr_decisions_excluded_from_shape_probe(self) -> None:
+        import numpy as np
+        import cv2
+
+        quads = np.array([
+            [[10, 10], [40, 10], [40, 40], [10, 40]],    # retained QR
+            [[60, 10], [90, 10], [90, 40], [60, 40]],    # redact QR whose mask missed
+            [[10, 60], [40, 60], [40, 90], [10, 90]],    # QR shape over a retained text item
+        ], dtype=np.float32)
+        detections = [
+            {"id": "qr-keep", "kind": "qr", "subtype": "qr_link", "bbox": [8, 8, 34, 34]},
+            {"id": "qr-redact", "kind": "qr", "subtype": "qr_link", "bbox": [60, 10, 30, 30]},
+            {"id": "text-keep", "kind": "text", "subtype": "phone", "bbox": [10, 60, 30, 30]},
+        ]
+        decisions = [
+            {"finding_id": "qr-keep", "action": "retain"},
+            {"finding_id": "qr-redact", "action": "redact"},
+            {"finding_id": "text-keep", "action": "retain"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(cv2, "QRCodeDetector") as factory:
+            path = Path(tmp) / "retained.png"
+            Image.new("RGB", (120, 120), "white").save(path)
+            factory.return_value.detectMulti.return_value = (True, quads)
+            status, boxes = service._find_uncovered_qr_like(
+                path, {"items": []}, detections=detections, decisions=decisions
+            )
+            self.assertEqual(status, "completed")
+            self.assertEqual(boxes, [[60, 10, 30, 30], [10, 60, 30, 30]])
+
+    def test_only_sufficient_overlap_with_retained_qr_is_excluded(self) -> None:
+        import numpy as np
+        import cv2
+
+        quad = np.array([[[0, 0], [30, 0], [30, 30], [0, 30]]], dtype=np.float32)
+        retained = [{"id": "qr-keep", "kind": "qr", "subtype": "qr_link", "bbox": [20, 20, 30, 30]}]
+        decision = [{"finding_id": "qr-keep", "action": "retain"}]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(cv2, "QRCodeDetector") as factory:
+            path = Path(tmp) / "partial.png"
+            Image.new("RGB", (60, 60), "white").save(path)
+            factory.return_value.detectMulti.return_value = (True, quad)
+            # Intersection 100, union 800 -> IoU 0.125 < IOU_MATCH_THRESHOLD.
+            self.assertEqual(
+                service._find_uncovered_qr_like(
+                    path, {"items": []}, detections=retained, decisions=decision
+                ),
+                ("completed", [[0, 0, 30, 30]]),
+            )
+
 
 class ServiceAnalysisTests(unittest.TestCase):
     def setUp(self) -> None:

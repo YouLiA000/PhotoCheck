@@ -32,8 +32,16 @@ class ReviewFailures(unittest.TestCase):
         self.session.add(self.analysis)
         self.session.set_output("one", self.output)
 
-    def run_review(self, probe, boxes, expected, initial="passed", unplanned=()):
+    def run_review(
+        self, probe, boxes, expected, initial="passed", unplanned=(),
+        detections=(), selected_ids=(), plan_items=None, residuals=(),
+    ):
         digest = hashlib.sha256(b"export").hexdigest()
+        if detections:
+            self.session.analyses["one"] = service.Analysis(
+                "one", "upload:one", self.source, self.analysis.descriptor,
+                tuple(detections), {}, (),
+            )
 
         def export(*args, output_dir, **kwargs):
             output = output_dir / "photo.jpg"
@@ -43,30 +51,50 @@ class ReviewFailures(unittest.TestCase):
                     output_path=output, output_sha256=digest, source_sha256="original",
                     source_format="JPEG", pixel_mean_abs_diff=1,
                 ),
-                verification={"disposal_state": initial, "checks": [], "residuals": []},
+                verification={
+                    "disposal_state": initial, "checks": [], "residuals": list(residuals),
+                },
                 full_recheck={"unplanned": unplanned, "warnings": []},
             )
 
+        regions = (
+            [
+                {"id": f"redact:{i}", "finding_id": None, "bbox": bbox, "method": "solid"}
+                for i, bbox in enumerate(plan_items)
+            ]
+            if plan_items is not None else []
+        )
         with (
             patch.object(service, "ingest_image", return_value=nullcontext()),
-            patch.object(service, "build_redaction_plan", return_value={"items": [], "revision": 1}),
+            patch.object(
+                service, "build_redaction_plan",
+                return_value={"items": regions, "revision": 1},
+            ),
             patch.object(service, "process_and_export", side_effect=export),
-            patch.object(service, "_find_uncovered_qr_like", return_value=(probe, boxes)),
+            patch.object(
+                service, "_find_uncovered_qr_like", return_value=(probe, boxes)
+            ) as probe_mock,
         ):
-            result = service.process("upload:one", [], analysis_id="one", revision=1)
+            result = service.process("upload:one", list(selected_ids), analysis_id="one", revision=1)
 
         self.assertEqual(result["disposal_state"], expected)
+        self.last_probe_kwargs = probe_mock.call_args.kwargs
         saved = json.loads(self.session.report("json", "one").read_text(encoding="utf-8"))
         self.assertEqual(saved["disposal_state"], expected)
+        self.assertEqual(saved["residuals"], list(residuals))
         text = self.session.report("txt", "one").read_text(encoding="utf-8")
-        label = {"failed": "未通过", "pending": "部分待确认", "passed": "本次计划中待处理区域未发现残留"}
+        label = {
+            "failed": "未通过", "pending": "部分待确认",
+            "passed": "本次计划中待处理区域未发现残留", "not_applicable": "无需处置",
+        }
         self.assertIn("处置状态：" + label[expected], text)
         items = [{"analysis_id": "one", "revision": 1, "sha256": digest}]
-        if expected == "passed":
+        if expected in {"passed", "not_applicable"}:
             service.write_batch_zip(items, BytesIO())
         else:
             with self.assertRaises(ValueError):
                 service.write_batch_zip(items, BytesIO())
+        return result
 
     def test_real_shape_probe_on_visible_code(self):
         import qrcode
@@ -98,6 +126,119 @@ class ReviewFailures(unittest.TestCase):
 
     def test_completed_clean_probe_preserves_pass(self):
         self.run_review("completed", [], "passed")
+
+    def test_all_retained_qr_is_not_applicable_and_zippable(self):
+        det = {"id": "qr-keep", "kind": "qr", "subtype": "qr_link", "bbox": [10, 10, 30, 30]}
+        retained_residual = {
+            "region_id": None, "finding_id": "qr-keep", "reason": "retained",
+            "kind": "qr", "subtype": "qr_link", "masked_summary": "qr/qr_link",
+        }
+        result = self.run_review(
+            "completed", [], "not_applicable", initial="not_applicable",
+            detections=[det], selected_ids=[], residuals=[retained_residual],
+        )
+        self.assertEqual(result["decisions"], {"redact": 0, "retain": 1})
+        passed_dets = self.last_probe_kwargs["detections"]
+        self.assertEqual(len(passed_dets), 1)
+        self.assertEqual(passed_dets[0]["id"], "qr-keep")
+        self.assertEqual(passed_dets[0]["bbox"], [7, 7, 36, 36])
+        self.assertEqual(
+            self.last_probe_kwargs["decisions"][0]["action"], "retain"
+        )
+        self.assertEqual(result["residuals"][0]["reason"], "retained")
+
+    def test_retained_qr_does_not_block_other_passed_redactions(self):
+        qr = {"id": "qr-keep", "kind": "qr", "subtype": "qr_link", "bbox": [50, 10, 25, 25]}
+        text = {"id": "text-1", "kind": "text", "subtype": "phone", "bbox": [10, 10, 30, 20]}
+        self.run_review(
+            "completed", [], "passed", initial="passed",
+            detections=[qr, text], selected_ids=["text-1"],
+            plan_items=[[10, 10, 30, 20]],
+        )
+        actions = {
+            d["finding_id"]: d["action"] for d in self.last_probe_kwargs["decisions"]
+        }
+        self.assertEqual(actions, {"qr-keep": "retain", "text-1": "redact"})
+
+    def test_retained_qr_with_unfinished_probe_stays_pending_not_failed(self):
+        det = {"id": "qr-keep", "kind": "qr", "subtype": "qr_link", "bbox": [10, 10, 30, 30]}
+        for status in ("failed", "skipped"):
+            with self.subTest(status=status):
+                self.run_review(
+                    status, [], "pending", initial="not_applicable",
+                    detections=[det], selected_ids=[],
+                )
+
+    def test_real_shape_probe_excludes_retained_qr_end_to_end(self):
+        import qrcode
+
+        buf = BytesIO()
+        image = qrcode.make("retained-qr-regression")
+        image.save(buf, format="PNG")
+        payload = buf.getvalue()
+        w, h = image.size
+        det = {"id": "qr-keep", "kind": "qr", "subtype": "qr_unknown", "bbox": [0, 0, w, h]}
+        retained_residual = {
+            "region_id": None, "finding_id": "qr-keep", "reason": "retained",
+            "kind": "qr", "subtype": "qr_unknown", "masked_summary": "qr/qr_unknown",
+        }
+        digest = hashlib.sha256(payload).hexdigest()
+
+        def run_real_probe(selected_ids, initial, residuals):
+            descriptor = {
+                "width": w, "height": h, "image_id": self.analysis.descriptor["image_id"],
+            }
+            self.session.analyses["one"] = service.Analysis(
+                "one", "upload:one", self.source, descriptor, (det,), {}, (),
+            )
+
+            def export(*args, output_dir, **kwargs):
+                output = output_dir / "photo.png"
+                output.write_bytes(payload)
+                return SimpleNamespace(
+                    export=SimpleNamespace(
+                        output_path=output, output_sha256=digest, source_sha256="original",
+                        source_format="PNG", pixel_mean_abs_diff=0,
+                    ),
+                    verification={
+                        "disposal_state": initial, "checks": [], "residuals": residuals,
+                    },
+                    full_recheck={"unplanned": [], "warnings": []},
+                )
+
+            with (
+                patch.object(service, "ingest_image", return_value=nullcontext()),
+                patch.object(
+                    service, "build_redaction_plan",
+                    side_effect=lambda *a, revision, **kw: {"items": [], "revision": revision},
+                ),
+                patch.object(service, "process_and_export", side_effect=export),
+            ):
+                return service.process("upload:one", selected_ids, analysis_id="one")
+
+        result = run_real_probe([], "not_applicable", [retained_residual])
+        self.assertEqual(result["qr_probe_status"], "completed")
+        self.assertEqual(result["undecoded_qr"], [])
+        self.assertEqual(result["disposal_state"], "not_applicable")
+        saved = json.loads(self.session.report("json", "one").read_text(encoding="utf-8"))
+        self.assertEqual(saved["disposal_state"], "not_applicable")
+        self.assertIn(
+            "处置状态：无需处置",
+            self.session.report("txt", "one").read_text(encoding="utf-8"),
+        )
+        service.write_batch_zip(
+            [{"analysis_id": "one", "revision": 1, "sha256": digest}], BytesIO()
+        )
+
+        # Without a retain Decision, the same real QR shape must fail and block ZIP.
+        result = run_real_probe(["qr-keep"], "passed", [])
+        self.assertEqual(result["qr_probe_status"], "completed")
+        self.assertTrue(result["undecoded_qr"])
+        self.assertEqual(result["disposal_state"], "failed")
+        with self.assertRaises(ValueError):
+            service.write_batch_zip(
+                [{"analysis_id": "one", "revision": 1, "sha256": digest}], BytesIO()
+            )
 
     def assert_retry_succeeds(self):
         self.assertIn("one", self.session.analyses)
