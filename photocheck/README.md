@@ -37,8 +37,12 @@ a new file without overwriting the source. The output:
 - uses a random `photocheck-<id>` filename that does not contain the source name;
 - contains no source EXIF, XMP, IPTC, PNG text or embedded thumbnail;
 - embeds only a newly generated standard sRGB ICC profile;
-- uses JPEG quality 92 when the source is JPEG, and lossless RGBA/RGB PNG for PNG;
+- uses JPEG quality 92 for JPEG input and lossless RGB/RGBA PNG for PNG, static WebP and BMP input
 - is reopened and checked with ExifTool before being returned.
+
+PNG preserves decoded pixels and any alpha channel outside redactions.
+A converted file can be larger than its source. `SanitizedExport.source_format` records
+the input format, while `output_path` uses the actual encoded file extension.
 
 If post-export verification finds residual content metadata, the output file is
 deleted and `UnsafeExportError` is raised.
