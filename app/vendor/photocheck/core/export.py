@@ -46,7 +46,7 @@ def sanitize_ingested(
     *,
     exiftool_path: str | os.PathLike[str] | None = None,
 ) -> SanitizedExport:
-    """Export an IngestedImage using its detected source format."""
+    """Export normalized pixels using the encoding selected for the source format."""
 
     return sanitize_image(
         ingested.image,
@@ -67,17 +67,21 @@ def sanitize_image(
 ) -> SanitizedExport:
     """Reconstruct pixels, export without copied metadata, then verify the file."""
 
-    output_format = source_format.upper()
+    source_format = source_format.upper()
+    # Only the encoder changes. Reports must still identify the original format.
+    output_format = "PNG" if source_format in {"WEBP", "BMP"} else source_format
     if output_format not in SUPPORTED_OUTPUT_FORMATS:
-        raise ExportError("source format must be JPEG or PNG")
+        raise ExportError("source format must be JPEG, PNG, WebP or BMP")
+    if getattr(image, "n_frames", 1) != 1:
+        raise ExportError("animated images are not supported")
     if image.width <= 0 or image.height <= 0:
         raise ExportError("image has invalid dimensions")
 
     working = _working_copy(image, output_format)
-    encoded = _encode_sanitized_image(working, output_format)
-    output_path = _write_unique(output_dir, encoded, output_format)
-
+    output_path = None
     try:
+        encoded = _encode_sanitized_image(working, output_format)
+        output_path = _write_unique(output_dir, encoded, output_format)
         sha256 = _sha256_file(output_path)
         pixel_mean_abs_diff = _verify_pixels(working, output_path, output_format)
         try:
@@ -92,14 +96,15 @@ def sanitize_image(
         if residual_tags:
             raise UnsafeExportError(residual_tags)
     except Exception:
-        output_path.unlink(missing_ok=True)
+        if output_path is not None:
+            output_path.unlink(missing_ok=True)
         raise
     finally:
         working.close()
 
     return SanitizedExport(
         output_path=output_path,
-        source_format=output_format,
+        source_format=source_format,
         output_sha256=sha256,
         source_sha256=source_sha256,
         pixel_mean_abs_diff=pixel_mean_abs_diff,
@@ -162,12 +167,17 @@ def _write_unique(
     for _ in range(5):
         destination = directory / f"photocheck-{uuid.uuid4().hex}.{extension}"
         try:
-            with destination.open("xb") as handle:
-                handle.write(encoded)
-            return destination
+            handle = destination.open("xb")
         except FileExistsError:
             continue
         except OSError as exc:
+            raise ExportError("cannot create sanitized image") from exc
+        try:
+            with handle as stream:
+                stream.write(encoded)
+            return destination
+        except OSError as exc:
+            destination.unlink(missing_ok=True)
             raise ExportError("cannot write sanitized image") from exc
     raise ExportError("could not allocate a unique output filename")
 
@@ -190,6 +200,8 @@ def _verify_pixels(
     try:
         with Image.open(output_path) as decoded:
             decoded.load()
+            if decoded.format != output_format:
+                raise ExportError("sanitized image format does not match its extension")
             if decoded.size != expected.size:
                 raise ExportError("sanitized image dimensions changed")
             actual = decoded.convert(expected.mode)
