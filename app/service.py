@@ -490,9 +490,13 @@ def _prepare_redaction_boxes(
     逐个遮盖会在中间留一条缝，缝里正好是没盖住的数字。2026-11-08 在实拍面单上
     实测到这条缝——导出图里能直接看到 `-56` 露在外面。
 
-    合并判据只用两条，都偏保守：
-      1. 同 kind/subtype 且 **掩码完全相同** —— 同一个值被读了两次；
-      2. 同 kind/subtype 且竖直重叠 ≥50%、水平间隙 ≤ 0.6 倍行高 —— 一个 token 被切开。
+    合并只适用于 kind="text" 的 OCR 文字碎片：二维码、人脸、手动补框都是
+    独立整体目标，相邻两个码不能合成一个框，否则只遮盖/保留其中一枚时会连
+    另一枚一起误遮，也会让整图重扫把主动保留的码判成计划外发现。
+
+    文字合并判据只用两条，都偏保守：
+      1. 同 subtype 且 **掩码完全相同** —— 同一个值被读了两次；
+      2. 同 subtype 且竖直重叠 ≥50%、水平间隙 ≤ 0.6 倍行高 —— 一个 token 被切开。
     两条都不满足就不动，避免把同一行上两个**不同**的号码粘成一个。
 
     外扩是为了盖住框边缘的半个笔画；宁可多盖一点，隐私工具不存在"盖太多"。
@@ -515,6 +519,8 @@ def _prepare_redaction_boxes(
     for i in range(len(index_map)):
         di = detections[index_map[i]]
         ci = boxes[i]
+        if di.get("kind") != "text":
+            continue
         for j in range(i + 1, len(index_map)):
             dj = detections[index_map[j]]
             cj = boxes[j]
