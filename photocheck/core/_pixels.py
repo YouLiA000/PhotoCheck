@@ -25,3 +25,23 @@ def clean_copy(image: Image.Image, mode: str) -> Image.Image:
             rebuilt.paste(converted)
     rebuilt.info.clear()
     return rebuilt
+
+
+def normalized_mode(image: Image.Image) -> str:
+    """Expand palette and colour-key transparency before discarding image.info."""
+    return "RGBA" if image.has_transparency_data else "RGB"
+
+
+def clear_hidden_colors(image: Image.Image) -> bool:
+    """Remove recoverable RGB under zero alpha on a private canvas. Return whether translucent."""
+    if image.mode != "RGBA":
+        return False
+    transparent = False
+    for box in tiles((0, 0, *image.size)):
+        alpha = image.crop(box).getchannel("A")
+        minimum, _ = alpha.getextrema()
+        transparent |= minimum < 255
+        if minimum == 0:
+            mask = alpha.point([255] + [0] * 255)
+            image.paste((255, 255, 255, 0), box, mask)
+    return transparent

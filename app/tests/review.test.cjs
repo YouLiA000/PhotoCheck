@@ -477,3 +477,23 @@ test('navigation warning covers unfinished work but never follows successful cle
   leave();
   assert.equal(prompts, 1);
 });
+
+test('transparent backdrop is view-only and resets when moving to another photo', () => {
+  const {context, item, elements} = reviewContext();
+  const classes = new Set();
+  elements['.stage'] = {classList: {toggle(name, active) {
+    if (active) classes.add(name); else classes.delete(name);
+  }}};
+  const before = JSON.stringify(context.exportRequest(item));
+  context.setBackdrop(true, true);
+  assert.equal(elements['#backdropTool'].hidden, false);
+  assert.equal(elements['#darkBackdrop'].checked, true);
+  assert.deepEqual([...classes], ['transparent', 'dark']);
+  context.setBackdrop(true);
+  assert.equal(elements['#darkBackdrop'].checked, false);
+  assert.deepEqual([...classes], ['transparent']);
+  context.setBackdrop(false);
+  assert.equal(elements['#backdropTool'].hidden, true);
+  assert.equal(classes.size, 0);
+  assert.equal(JSON.stringify(context.exportRequest(item)), before);
+});

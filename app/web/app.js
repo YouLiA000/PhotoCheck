@@ -166,6 +166,7 @@ function markActive(sourceId) {
 /* ---------------- 选图与检测 ---------------- */
 
 function resetView() {
+  setBackdrop(false);
   $('#btnProcess').disabled = true;
   $('#cleanup').hidden = true;
   $('#placeholder').hidden = false;
@@ -241,8 +242,16 @@ async function detect(file) {
   }
 }
 
+function setBackdrop(visible, dark = false) {
+  $('#backdropTool').hidden = !visible;
+  $('#darkBackdrop').checked = visible && dark;
+  $('.stage').classList.toggle('transparent', visible);
+  $('.stage').classList.toggle('dark', visible && dark);
+}
+
 function presentReview() {
   const data = state.info;
+  setBackdrop(data.has_transparency === true);
   $('#cleanup').hidden = !!batch.length;
   $('#stageTitle').textContent = state.title;
   const actionable = data.actionable_count;
@@ -268,6 +277,9 @@ function presentReview() {
 function reviewNote() {
   const rep = state.result;
   const notes = [];
+  if (state.info?.has_transparency) {
+    notes.push('自动检测使用白底。请切换深色底，检查浅色文字和码区。底色不会写进副本。');
+  }
   const warnings = rep?.warnings || state.warnings;
   if (warnings.length) {
     const names = new Set(warnings.map(w => {
@@ -863,6 +875,7 @@ function init() {
     }
   } catch { /* Browsers may disable session storage. */ }
   $('#cleanup').onclick = cleanup;
+  $('#darkBackdrop').onchange = ev => setBackdrop(state.info?.has_transparency === true, ev.target.checked);
   setupBatch();
   $('#zoomIn').onclick = () => zoomTo(state.zoom + 0.5);
   $('#zoomOut').onclick = () => zoomTo(state.zoom - 0.5);
