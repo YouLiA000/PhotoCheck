@@ -32,7 +32,7 @@
   <aside class="rail">
     <section id="batch" hidden>
       <h2>逐张检查 <span id="batchCount" class="badge"></span></h2>
-      <p class="sub">点开照片后开始检测。逐张查看副本，确认后再一起保存。</p>
+      <p class="sub">逐张查看并确认副本，再一起保存。刷新会丢失本批次的编辑和勾选。</p>
       <div id="batchList"></div>
       <button id="saveBatch" class="primary" disabled>下载 ZIP</button>
       <button id="endBatch" class="mini">结束并清除本批次</button>
@@ -46,9 +46,10 @@
     <section id="uploadPanel">
       <h2>上传照片</h2>
       <label class="drop" id="drop">
-        <input type="file" id="file" multiple accept="image/jpeg,image/png,image/webp,image/bmp" hidden>
-        <strong>点这里，或把图片拖进来</strong>
-        <span>最多 8 张，每张 ≤ 40 MB<br>JPG / PNG / WebP / BMP</span>
+        <input type="file" id="file" multiple accept="image/jpeg,image/png,image/webp,image/bmp"
+               aria-label="选择照片" aria-describedby="fileLimit">
+        <strong>选择照片，或把图片拖进来</strong>
+        <span id="fileLimit">最多 8 张，每张 ≤ 40 MB<br>JPG / PNG / WebP / BMP</span>
         <span class="tiny">仅在本机处理。记录 24 小时后过期，程序运行时定期清理临时文件。</span>
       </label>
     </section>
@@ -68,14 +69,14 @@
   <section class="stage">
     <div class="stage-head">
       <div>
-        <div class="stage-title" id="stageTitle">选一张图开始</div>
+        <div class="stage-title" id="stageTitle" tabindex="-1" role="heading" aria-level="2" aria-describedby="stageSub">选一张图开始</div>
         <div class="stage-sub" id="stageSub">左侧选示例，或上传你自己的照片</div>
       </div>
       <div class="stage-tools">
-        <button class="tab" id="btnManual" title="开启后在图上拖一个矩形，补检测漏掉的区域">手动补框</button>
+        <button class="tab" id="btnManual" aria-controls="manualTools" aria-pressed="false" disabled>手动补框</button>
         <button class="tab act" id="btnUndo" title="撤销补框编辑（Ctrl+Z）" hidden>撤销</button>
         <button class="tab act" id="btnRedo" title="重做补框编辑（Ctrl+Y）" hidden>重做</button>
-        <button class="tab act" id="btnClearManual" title="清空全部补框（切图也会清空）" hidden>清空</button>
+        <button class="tab act" id="btnClearManual" title="清空当前图片的补框，可撤销" hidden>清空</button>
         <div class="tabs" id="tabs" hidden>
           <button class="tab active" data-view="detect">检测</button>
           <button class="tab" data-view="after">处理后</button>
@@ -86,12 +87,14 @@
 
     <div id="reviewNote" class="list-note" role="status" hidden></div>
     <div id="manualTools" hidden>
-      <span>空白处拖出新框，拖框内移动，拖角点缩放。手动框使用实心遮盖。</span>
+      <span id="manualKeys">拖动空白处画框，拖框移动，拖角缩放。键盘可添加实心框，在画布上用方向键移动，按住 Shift 调整大小，Ctrl 加速，PageUp / PageDown 切换框，Esc 退出。</span>
+      <button class="mini" id="addBox">添加实心框</button>
       <button class="mini" id="deleteBox" hidden>删除选中框</button>
+      <span id="boxStatus" role="status"></span>
     </div>
-    <div id="viewport">
+    <div id="viewport" role="group" aria-label="原图和遮盖区域">
     <div class="canvas-wrap" id="wrap">
-      <img id="stageImg" alt="" hidden>
+      <img id="stageImg" alt="原图" hidden>
       <svg id="overlay" preserveAspectRatio="none"></svg>
       <div class="placeholder" id="placeholder">
         <div class="ph-icon">◈</div>
@@ -121,8 +124,8 @@
         <span class="cmp-tag left">原图</span>
         <span class="cmp-tag right">处理后</span>
       </div>
-      <input type="range" id="cmpRange" min="0" max="100" value="50">
-      <div class="cmp-hint">左侧 = 原图　·　右侧 = 处理后　·　拖动中间滑杆切换</div>
+      <input type="range" id="cmpRange" aria-label="对比图中原图占比" min="0" max="100" value="50">
+      <div class="cmp-hint">左侧为原图，右侧为处理后。拖动滑杆或使用方向键调整。</div>
     </div>
 
     <div class="stage-foot">
@@ -172,7 +175,7 @@
     </section>
 
     <section class="report" id="report" hidden>
-      <div class="report-head">
+      <div class="report-head" tabindex="-1">
         <h2>复检报告</h2>
         <span class="state" id="stateBadge">—</span>
       </div>
@@ -192,7 +195,8 @@
   </aside>
 </main>
 
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status" aria-atomic="true"></div>
+<div class="visually-hidden" id="progress" role="status"></div>
 <script src="/static/app.js"></script>
 <script src="/static/batch.js"></script>
 <script src="/static/manual.js"></script>

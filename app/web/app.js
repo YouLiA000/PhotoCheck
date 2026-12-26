@@ -40,6 +40,15 @@ function newReview() {
 
 let state = newReview();
 let batch = [];
+let leavingAfterCleanup = false;
+
+function warnBeforeLeave(event) {
+  if (leavingAfterCleanup) return;
+  if (!batch.length && !state.working && !state.result && state.revision === 1 &&
+      !state.inspected.size) return;
+  event.preventDefault();
+  event.returnValue = true;
+}
 
 /* ---------------- 基础 ---------------- */
 
@@ -68,13 +77,20 @@ function toast(message, isError = false) {
   toastTimer = setTimeout(() => { el.className = 'toast'; }, 3200);
 }
 
+let focusBeforeBusy = null;
 function busy(on, text = '处理中…') {
   const wrap = $('.stage');
+  if (on) focusBeforeBusy = document.activeElement;
   state.working = on;
   $('main').inert = on;
+  $('#progress').textContent = on ? text : '';
   const old = wrap.querySelector('.loading');
   if (old) old.remove();
-  if (!on) return;
+  if (!on) {
+    focusBeforeBusy?.focus({preventScroll:true});
+    focusBeforeBusy = null;
+    return;
+  }
   const div = document.createElement('div');
   div.className = 'loading';
   div.innerHTML = `<span class="spinner"></span><span>${text}</span>`;
@@ -126,8 +142,10 @@ async function loadSamples() {
   const box = $('#gallery');
   box.innerHTML = '';
   samples.forEach((s) => {
-    const el = document.createElement('div');
+    const el = document.createElement('button');
+    el.type = 'button';
     el.className = 'thumb';
+    el.setAttribute('aria-pressed', 'false');
     el.dataset.id = s.id;
     el.innerHTML = `<img src="/api/source-image?source=sample:${esc(s.id)}" alt="">
                     <span title="${esc(s.hint)}">${esc(s.title)}</span>`;
@@ -139,7 +157,9 @@ async function loadSamples() {
 
 function markActive(sourceId) {
   document.querySelectorAll('.thumb').forEach((el) => {
-    el.classList.toggle('active', `sample:${el.dataset.id}` === sourceId);
+    const active = `sample:${el.dataset.id}` === sourceId;
+    el.classList.toggle('active', active);
+    el.setAttribute('aria-pressed', String(active));
   });
 }
 
@@ -217,6 +237,7 @@ async function detect(file) {
     toast(err.message, true);
   } finally {
     busy(false);
+    $('#stageTitle').focus();
   }
 }
 
@@ -273,6 +294,7 @@ function reviewNote() {
 function zoomTo(value) {
   const wrap = $('#wrap');
   state.zoom = Math.max(1, Math.min(4, value));
+  updateViewportFocus();
   wrap.style.width = `${state.zoom * 100}%`;
   wrap.style.maxWidth = `calc(${62 * state.zoom}vh * ${state.width} / ${state.height})`;
   $('#zoomReset').textContent = `${state.zoom * 100}%`;
@@ -437,7 +459,7 @@ function renderList() {
         <div class="v">${esc(detail)}${esc(extra)}</div>
         <div class="v">${esc(evidenceLabel(d))}</div>
       </label>
-      <button class="mini" type="button">定位</button>`;
+      <button class="mini" type="button" aria-label="定位第 ${list.childElementCount + 1} 项，${esc(subtypeLabel(d))}">定位</button>`;
     el.querySelector('button').onclick = () => {
       setView('detect');
       const [x, y, w, h] = d.bbox;
@@ -448,11 +470,14 @@ function renderList() {
         (x + w / 2) * wrap.clientWidth / state.width - view.clientWidth / 2,
         (y + h / 2) * wrap.clientHeight / state.height - view.clientHeight / 2,
       );
+      view.scrollIntoView({block:'nearest'});
     };
     el.querySelector('input').addEventListener('change', (ev) => {
       if (ev.target.checked) state.selected.add(d.id); else state.selected.delete(d.id);
       bumpRevision('处置决定已变化，旧复检报告已失效');
-      renderList();
+      // Keep the checkbox itself focused so Space followed by Tab stays in this list.
+      el.classList.toggle('on', ev.target.checked);
+      el.classList.toggle('off', !ev.target.checked);
     });
     list.appendChild(el);
   });
@@ -548,6 +573,15 @@ async function process() {
   } finally {
     busy(false);
     $('#btnProcess').disabled = !state.detected;
+    if (state.result) {
+      const target = canApprove(state.result) ? '[data-view="after"]' : '.report-head';
+      $(target).focus();
+      $(target).scrollIntoView({block:'nearest'});
+    } else if (state.recovery === 'redetect') {
+      focusBatchRow(state);
+    } else {
+      $('#btnProcess').focus?.({preventScroll:true});
+    }
   }
 }
 
@@ -732,7 +766,11 @@ function setView(view) {
   }
   state.view = view;
   updateManualTools();
-  document.querySelectorAll('.tab[data-view]').forEach((t) => t.classList.toggle('active', t.dataset.view === view));
+  document.querySelectorAll('.tab[data-view]').forEach((t) => {
+    const active = t.dataset.view === view;
+    t.classList.toggle('active', active);
+    t.setAttribute('aria-pressed', String(active));
+  });
   $('#viewport').hidden = view !== 'detect';
   $('#zoomTools').hidden = !state.detected || view !== 'detect';
   $('#afterView').hidden = view !== 'after';
@@ -796,6 +834,7 @@ async function clearReviews(ids, replacing = false) {
   if (!pending.length) {
     if (!replacing) {
       try { sessionStorage.setItem('cleanupComplete', '1'); } catch { /* Optional notice. */ }
+      leavingAfterCleanup = true;
       location.replace(location.pathname);
     }
     return true;
@@ -816,6 +855,7 @@ function cleanup() {
 }
 
 function init() {
+  window.addEventListener('beforeunload', warnBeforeLeave);
   try {
     if (sessionStorage.getItem('cleanupComplete')) {
       sessionStorage.removeItem('cleanupComplete');

@@ -132,20 +132,38 @@ def test_metadata_errors_never_publish_tags_or_diagnostics():
         assert not any(s in message for s in (KEYWORD, MARKER))
 
 
-@pytest.mark.parametrize("broken", [False, True])
+def test_warning_during_upload_explains_retry_without_echoing_the_diagnostic(isolated):
+    sample = isolated / "upload.png"
+    make_image(sample, "png")
+    payload = [{"File:FileType": "PNG", "ExifTool:Warning": MARKER}]
+    result = SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode())
+    with patch.object(core_metadata.subprocess, "run", return_value=result):
+        with pytest.raises(ValueError) as caught:
+            service.detect_upload(sample.read_bytes())
+    message = server._public_error(caught.value)
+    assert "原图" in message and "ExifTool" in message and "告警" in message
+    assert MARKER not in message and MARKER not in str(caught.value)
+    assert not any(service.UPLOADS.iterdir()) and not service.SESSION.analyses
+
+
+@pytest.mark.parametrize("broken", ["residual", "scan", "warning"])
 def test_final_verifier_failure_withdraws_output_even_after_successful_encoding(isolated, broken):
     original = isolated / "test.png"
     make_image(original, "png")
     found = service.detect_upload(original.read_bytes())
     key = found["analysis_id"]
     with patch("photocheck.core.verification.read_metadata") as scan:
-        if broken:
+        if broken == "warning":
+            scan.side_effect = core_metadata.ExifToolWarningError(MARKER)
+        elif broken == "scan":
             scan.side_effect = MetadataScanError(MARKER)
         else:
             scan.return_value = {"PNG:" + KEYWORD: MARKER}
         with pytest.raises(VerificationError) as caught:
             service.process(found["source_id"], [], analysis_id=key)
-    assert "副本元数据核验未完成" in server._public_error(caught.value)
+    message = server._public_error(caught.value)
+    assert "副本元数据核验未完成" in message and MARKER not in message
+    assert ("告警" in message) == (broken == "warning")
     assert scan.call_args.kwargs["expected_sha256"]
     assert key not in service.SESSION.published
     assert not any(service.OUTPUTS.iterdir())
