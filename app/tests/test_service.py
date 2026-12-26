@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import tempfile
 import time
@@ -161,6 +162,24 @@ class QrReviewTests(unittest.TestCase):
             )
 
 
+    def test_retained_qr_matches_once_and_only_when_unambiguous(self) -> None:
+        import cv2
+        import numpy as np
+
+        box = [10, 10, 30, 30]
+        quad = [[10, 10], [40, 10], [40, 40], [10, 40]]
+        detections = [{"id": key, "kind": "qr", "bbox": box} for key in ("a", "b")]
+        decisions = [{"finding_id": key, "action": "retain"} for key in ("a", "b")]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(cv2, "QRCodeDetector") as detector:
+            path = Path(tmp) / "ambiguous.png"
+            Image.new("RGB", (60, 60), "white").save(path)
+            for shapes, keep in (([quad, quad], decisions[:1]), ([quad], decisions)):
+                detector.return_value.detectMulti.return_value = (True, np.array(shapes))
+                self.assertEqual(service._find_uncovered_qr_like(
+                    path, {"items": []}, detections=detections, decisions=keep,
+                ), ("completed", [box]))
+
+
 class ServiceAnalysisTests(unittest.TestCase):
     def setUp(self) -> None:
         service.SESSION.clear()
@@ -288,16 +307,21 @@ class ServiceAnalysisTests(unittest.TestCase):
                 output.write_bytes(b"generated")
                 return SimpleNamespace(
                     export=SimpleNamespace(
-                        output_path=str(output), output_sha256="out", source_sha256="source",
+                        output_path=str(output), output_sha256=hashlib.sha256(b"generated").hexdigest(),
+                        source_sha256="source",
                         source_format="JPEG", pixel_mean_abs_diff=0,
                     ),
-                    verification={"disposal_state": "not_applicable", "checks": [], "residuals": []},
-                    full_recheck={"detections": [], "warnings": []},
+                    verification={"disposal_state": "not_applicable", "checks": [], "residuals": [],
+                                  "image_id": plan["image_id"], "plan_revision": plan["revision"]},
+                    full_recheck={"detections": [], "warnings": [], "retained_count": 0,
+                                  "unplanned": [], "unplanned_count": 0, "image_id": plan["image_id"]},
                 )
 
             with (
                 mock.patch.object(service, "OUTPUTS", outputs),
                 mock.patch.object(service, "resolve_source", side_effect=resolve),
+                mock.patch.object(service, "_EXIFTOOL", Path("mock-tool")),
+                mock.patch.object(service, "_find_uncovered_qr_like", return_value=("completed", [])),
                 mock.patch.object(
                     service,
                     "ingest_image",

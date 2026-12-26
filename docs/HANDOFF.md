@@ -1,6 +1,22 @@
 # PhotoCheck 集成状态
 
-更新时间：2026-12-25
+更新时间：2026-12-26
+
+## 2026-12-26 交接
+
+- 基线为 #9 合入后的 `d656d7d`。本次把单图、ZIP、打开文件夹和临时记录清理放在同一阶段。
+  应用在 `app/delivery.py` 集中判定交付条件，沿用 v4 区域判定。未更改检测模型和 v4 契约。
+- 本地页面使用检测返回的 `image_url` 及处理返回的 `output_url` 和 `reports`。
+  处理请求必须指定 `analysis_id` 和 `selected_ids`。原来的 `GET /api/output-image` 已停用。
+  单图下载和打开文件夹分别使用 `POST /api/download` 与 `POST /api/reveal`。
+  两者和 `POST /api/batch` 的每个 `items` 成员均提交 `analysis_id`、`export_id`、
+  `revision`、`sha256`。需要人工核对时还要传布尔值 `confirmed: true`。
+  该标志记录页面操作，不能证明用户实际看过图片。
+- 更改方案后页面按结果标识撤销旧链接。清理时先撤销访问，再删除已知文件。
+  部分失败时保留重试目标。请勿手动清空整个 `work/`，其中可能还有其他任务或用户另存的文件。
+- 回归入口为 `python tools/smoke.py`。重点查看 `app/tests/test_delivery.py` 的本地 HTTP 测试、
+  `test_adjacent_qr.py` 的双码组合和 `review.test.cjs` 的确认与清理流程。
+  便携包仍通过 `python tools/build_app.py --verify-only` 验收。已发布的演示包未更新。
 
 ## 2026-12-25 交接
 

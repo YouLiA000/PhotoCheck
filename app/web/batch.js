@@ -16,9 +16,7 @@ async function openReview(item) {
 }
 
 function canApprove(rep) {
-  return ['passed', 'pending', 'not_applicable'].includes(rep?.disposal_state)
-    && rep.qr_probe_status === 'completed' && rep.undecoded_qr?.length === 0
-    && !rep.full_recheck?.unplanned?.some(item => item.kind === 'qr');
+  return !!rep?.export_id && ['ready', 'confirm'].includes(rep.delivery?.mode);
 }
 
 function batchStatus(item) {
@@ -61,22 +59,13 @@ function renderBatch() {
 function toggleApproval() {
   const rep = state.result;
   if (state.working || !canApprove(rep)) return;
-  if (!state.approved) {
-    const warnings = [];
-    if (rep.disposal_state === 'pending') warnings.push('部分区域待确认');
-    if (rep.decisions.retain) warnings.push('有主动保留项');
-    if (rep.warnings.length) warnings.push('检测能力受限');
-    if (rep.full_recheck?.unplanned_count) warnings.push('有计划外发现');
-    if (warnings.length && !confirm(warnings.join('，') + '。已人工核对这张副本并确认加入 ZIP？')) return;
-  }
+  if (!state.approved && !confirmExport(rep, '加入 ZIP')) return;
   state.approved = !state.approved;
   renderBatch();
 }
 
 function approvedExports() {
-  return batch.filter(item => item.approved && canApprove(item.result)).map(item => ({
-    analysis_id: item.analysisId, revision: item.revision, sha256: item.result.export.sha256,
-  }));
+  return batch.filter(item => item.approved && canApprove(item.result)).map(exportRequest);
 }
 
 async function downloadBatch() {
@@ -84,17 +73,7 @@ async function downloadBatch() {
   if (!items.length || state.working) return;
   busy(true, '正在核对并打包…');
   try {
-    const res = await fetch('/api/batch', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({items}),
-    });
-    if (!res.ok) throw new Error((await res.json()).error || '打包失败');
-    const url = URL.createObjectURL(await res.blob());
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'PhotoCheck.zip';
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    await downloadFile('/api/batch', 'PhotoCheck.zip', {items});
   } catch (err) {
     toast(err.message, true);
   } finally {

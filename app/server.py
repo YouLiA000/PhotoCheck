@@ -47,7 +47,11 @@ _IDCARD_RE = re.compile(r"(?<![0-9A-Za-z])\d{17}[\dXx](?![0-9A-Za-z])")
 def _public_error(exc: Exception) -> str:
     """Return a user-safe message without raw identifiers or tracebacks."""
 
+    if isinstance(exc, OSError):
+        return "文件已清除、过期或不可访问，请检查占用情况并重新生成"
     text = str(exc)
+    if "/" in text or "\\" in text:
+        return "处理失败，请检查图片或本地文件状态"
     text = _PHONE_RE.sub("1**********", text)
     text = _IDCARD_RE.sub("******************", text)
     return text
@@ -56,7 +60,7 @@ def _public_error(exc: Exception) -> str:
 def _log_exception(exc: Exception, route: str) -> None:
     """Log only the exception type; exception text may contain private input."""
 
-    print(f"PhotoCheck request failed: {type(exc).__name__} ({route})", file=sys.stderr)
+    print(f"PhotoCheck request failed: {type(exc).__name__}", file=sys.stderr)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -98,7 +102,10 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         if length > MAX_UPLOAD:
             raise ValueError("请求体过大")
-        return json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        if not isinstance(body, dict):
+            raise ValueError("请求格式不正确")
+        return body
 
     def _send_file(self, path: Path, content_type: str | None = None) -> None:
         if not path.is_file():
@@ -152,24 +159,33 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "/api/samples":
                 self._json({"samples": service.samples()})
             elif route == "/api/status":
-                self._json(service.status())
+                status = service.status()
+                status.pop("work", None)
+                self._json(status)
             elif route == "/api/source-image":
                 source = (query.get("source") or [""])[0]
+                if source.startswith("upload:"):
+                    key = query.get("analysis", [""])[0]
+                    if not key:
+                        raise ValueError("缺少检测记录")
+                    service.SESSION.get(source, key)
                 self._send_file(service.resolve_source(source))
-            elif route == "/api/output-image":
-                self._send_file(service.output_image((query.get("analysis") or [None])[0]))
-            elif route == "/api/report":
-                kind = (query.get("kind") or ["txt"])[0]
-                if kind not in ("json", "txt"):
-                    self._error(HTTPStatus.BAD_REQUEST, "kind 只能是 json 或 txt")
-                    return
-                path = service.report_file(kind, (query.get("analysis") or [None])[0])
-                self._send_file(path, "application/json; charset=utf-8"
-                                if kind == "json" else "text/plain; charset=utf-8")
+            elif route in {"/api/preview", "/api/report"}:
+                kind = "preview" if route == "/api/preview" else query.get("kind", [""])[0]
+                if route == "/api/report" and kind not in {"txt", "json"}:
+                    raise ValueError("请选择报告格式")
+                request = {"analysis_id": query.get("analysis", [""])[0],
+                           "export_id": query.get("export_id", [""])[0]}
+                _, data = service.SESSION.read_export(request, kind)
+                mime = {"txt": "text/plain; charset=utf-8", "json": MIME_TYPES[".json"],
+                        "preview": "image/png" if data.startswith(b"\x89PNG") else "image/jpeg"}
+                self._send(HTTPStatus.OK, data, mime[kind])
             elif route == "/api/health":
                 self._json({"ok": True})
             else:
-                self._error(HTTPStatus.NOT_FOUND, f"未知路径 {route}")
+                self._error(HTTPStatus.NOT_FOUND, "未知路径")
+        except (ValueError, RuntimeError) as exc:
+            self._error(HTTPStatus.BAD_REQUEST, _public_error(exc))
         except FileNotFoundError as exc:
             self._error(HTTPStatus.NOT_FOUND, _public_error(exc))
         except Exception as exc:  # noqa: BLE001
@@ -234,9 +250,27 @@ class Handler(BaseHTTPRequestHandler):
             body = self._read_json()
             if route == "/api/batch":
                 self._download_batch(body.get("items", []))
-            elif route == "/api/reveal":
-                folder = service.reveal_in_explorer(body.get("analysis_id"))
-                self._json({"folder": folder})
+            elif route == "/api/revoke":
+                key = body.get("analysis_id")
+                if not isinstance(key, str) or not body.get("export_id"):
+                    raise ValueError("缺少结果标识")
+                service.SESSION.revoke(key, body["export_id"])
+                self._json({"ok": True})
+            elif route in {"/api/download", "/api/reveal"}:
+                if not PROCESS_SLOT.acquire(blocking=False):
+                    self._error(HTTPStatus.TOO_MANY_REQUESTS, "请等待当前任务完成")
+                    return
+                try:
+                    if route == "/api/reveal":
+                        service.reveal_in_explorer(body)
+                    else:
+                        path, data = service.SESSION.read_export(body, "download")
+                finally:
+                    PROCESS_SLOT.release()
+                if route == "/api/reveal":
+                    self._json({"opened": True})
+                else:
+                    self._send(HTTPStatus.OK, data, MIME_TYPES[path.suffix.lower()])
             elif route in {"/api/process", "/api/detect", "/api/cleanup"}:
                 if not PROCESS_SLOT.acquire(blocking=False):
                     self._error(
@@ -254,19 +288,23 @@ class Handler(BaseHTTPRequestHandler):
                             raise ValueError("缺少检测记录")
                         self._json(service.cleanup_analysis(analysis_id))
                         return
+                    key = body.get("analysis_id")
+                    if not isinstance(key, str) or not key:
+                        raise ValueError("缺少检测记录")
                     result = service.process(
                         str(body.get("source_id") or ""),
-                        [str(x) for x in (body.get("selected_ids") or [])],
-                        str(body.get("method") or "solid"),
-                        body.get("manual_boxes") or [],
-                        str(body.get("analysis_id") or "") or None,
+                        body.get("selected_ids"),
+                        body.get("method", "solid"),
+                        body.get("manual_boxes"),
+                        key,
                         revision=body.get("revision"),
                     )
                 finally:
                     PROCESS_SLOT.release()
-                self._json(result)
+                # The local evaluation tooling needs the path. The browser does not.
+                self._json({k: v for k, v in result.items() if k != "output_path"})
             else:
-                self._error(HTTPStatus.NOT_FOUND, f"未知接口 {route}")
+                self._error(HTTPStatus.NOT_FOUND, "未知接口")
         except (ValueError, FileNotFoundError, RuntimeError) as exc:
             self._error(HTTPStatus.BAD_REQUEST, _public_error(exc))
         except Exception as exc:  # noqa: BLE001
@@ -319,8 +357,6 @@ def pick_port(start: int = 7861, attempts: int = 20) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     import argparse
-    import threading
-    import time
     import webbrowser
 
     parser = argparse.ArgumentParser(description="PhotoCheck 照片隐私体检（本地运行）")

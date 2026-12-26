@@ -49,7 +49,7 @@
         <input type="file" id="file" multiple accept="image/jpeg,image/png,image/webp,image/bmp" hidden>
         <strong>点这里，或把图片拖进来</strong>
         <span>最多 8 张，每张 ≤ 40 MB<br>JPG / PNG / WebP / BMP</span>
-        <span class="tiny">图片只在本机处理，不会发到任何服务器</span>
+        <span class="tiny">仅在本机处理。记录 24 小时后过期，程序运行时定期清理临时文件。</span>
       </label>
     </section>
 
@@ -176,14 +176,15 @@
         <h2>复检报告</h2>
         <span class="state" id="stateBadge">—</span>
       </div>
+      <div class="delivery" id="delivery" role="status"></div>
       <button id="approve" class="mini" hidden>确认加入 ZIP</button>
       <div class="kv" id="reportKv"></div>
       <div class="checks" id="reportChecks"></div>
       <div class="export" id="reportExport"></div>
       <div class="report-actions" id="reportActions" hidden>
-        <a class="mini" id="dlImage" download>保存脱敏图</a>
-        <a class="mini" id="dlTxt" download>下载报告（TXT）</a>
-        <a class="mini" id="dlJson" download>JSON</a>
+        <button type="button" class="mini" id="dlImage">保存脱敏图</button>
+        <button type="button" class="mini" id="dlTxt">下载报告（TXT）</button>
+        <button type="button" class="mini" id="dlJson">JSON</button>
         <button class="mini" id="btnReveal" type="button">在文件夹中显示</button>
       </div>
     </section>

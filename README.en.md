@@ -25,6 +25,18 @@ The source adds static WebP and BMP export to PNG, multi-image review, manual
 box editing, ZIP downloads and a stricter offline self-check. These changes
 postdate the downloadable demo. Use `setup.ps1` and `run_app.ps1` for development.
 
+The app checks the same export for individual downloads, folder access and
+ZIP inclusion. A result marked `confirm` requires review of retained content,
+uncertain checks or unexpected findings. The review preview is a JPEG up to
+1600 pixels on its longest side. Saving returns the actual export. A blocked
+result offers diagnostic reports only. Regeneration invalidates earlier links.
+Changing or removing the image or either report invalidates the set.
+
+Save copies outside the temporary work folder. Generated files, including
+blocked results, can still be read from the local disk. Records expire after
+24 hours. The app attempts cleanup at startup and hourly while running.
+To remove a record sooner, use the cleanup control and retry if files are busy.
+
 ```powershell
 python tools\build_app.py --verify-only
 python tools\build_app.py

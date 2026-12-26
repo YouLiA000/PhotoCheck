@@ -14,6 +14,7 @@ REQUIRED = (
     "启动.bat", "Start.bat", "自检.bat", "Check.bat", "README_FIRST.txt",
     "使用说明.txt", "项目说明.md", "README.md", "requirements.txt",
     "app/main.py", "app/server.py", "app/selfcheck.py", "app/service.py",
+    "app/delivery.py", "app/web/batch.js", "app/web/manual.js",
     "app/web/index.html", "app/web/app.js", "app/web/style.css", "app/samples/samples.json",
     "app/samples/demo-02.jpg", "app/samples/demo-03.jpg",
     "app/vendor/photocheck/core/export.py",

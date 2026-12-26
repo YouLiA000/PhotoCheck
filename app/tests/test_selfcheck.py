@@ -29,6 +29,7 @@ def service(tmp_path, monkeypatch):
     regions = [{"id": f"r-{i}", "finding_id": i, "method": "solid"} for i in selected]
     report = {
         "disposal_state": "passed", "exiftool": True, "plan_revision": 1,
+        "region_state": "passed", "delivery": {"mode": "ready", "reasons": []},
         "decisions": {"redact": 3, "retain": 0}, "plan_items": 3, "plan_regions": regions,
         "checks": [{"region_id": r["id"], "status": "passed"} for r in regions],
         "warnings": [], "residuals": [], "undecoded_qr": [], "qr_probe_status": "completed",
@@ -70,7 +71,8 @@ def test_sample_preserves_source_and_excludes_metadata(service):
     {"disposal_state": value} for value in ("pending", "failed", "not_applicable")
 ] + [{"checks": []}, {"residuals": [{}]}, {"undecoded_qr": [[0, 0, 1, 1]]},
      {"plan_revision": 2}, {"warnings": ["warning"]}, {"full_recheck": None},
-     {"qr_probe_status": "skipped"}, {"exiftool": False}])
+     {"qr_probe_status": "skipped"}, {"exiftool": False}, {"region_state": "pending"},
+     {"delivery": {"mode": "blocked", "reasons": []}}])
 def test_incomplete_verification_fails_even_before_reading_reports(service, change):
     service.process.return_value.update(change)
     with pytest.raises(selfcheck.CheckFailure):

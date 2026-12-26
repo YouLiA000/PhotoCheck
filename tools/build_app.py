@@ -204,10 +204,12 @@ USAGE = """PhotoCheck · 照片隐私体检  v1.0
   · 人脸
   · 拍摄信息（GPS、时间、机型、处理软件、缩略图）
   · 勾选要擦的内容 → 生成脱敏副本 → 逐区域复检 + 整图重扫
+  · 请按报告提示核对预览。暂停交付时只提供诊断报告，请处理提示的问题后重新生成。
 
 【隐私说明】
 · 全程在本机运行，**不联网、不上传任何图片**
 · 临时文件默认保存在 work\\，目录不可写时会使用系统临时目录。请先另存成品和报告。
+· 记录 24 小时后过期。启动时及运行中每小时清理过期文件，也可主动清除本次记录。
 · 界面上显示的号码一律是掩码（例如 177****4805）
 · `passed` 只表示本次计划区域与同管线整图复检未发现残留，不是安全承诺
 
@@ -326,27 +328,32 @@ def _check_download(port: int, out: Path, opener) -> None:
     before = verify_package.sha256(sample)
     detection = json.loads(fetch("analyze-upload", sample.read_bytes()))
     key = detection["analysis_id"]
+    if fetch(detection["image_url"].removeprefix("/api/")) != sample.read_bytes():
+        raise RuntimeError("Upload preview differs from the selected sample")
     selected = [d["id"] for d in detection["detections"] if d["kind"] != "meta"]
     result = json.loads(fetch("process", {
         "source_id": detection["source_id"], "analysis_id": key, "revision": 1,
         "method": "solid", "selected_ids": selected,
     }))
     copy = out.parent / "另存副本.jpg"
-    copy.write_bytes(fetch("output-image?analysis=" + key))
-    report = json.loads(fetch("report?kind=json&analysis=" + key))
+    request = {"analysis_id": key, "revision": 1, "export_id": result["export_id"],
+               "sha256": result["export"]["sha256"], "confirmed": True}
+    copy.write_bytes(fetch("download", request))
+    report = json.loads(fetch(result["reports"]["json"].removeprefix("/api/")))
     if (not selected or result["disposal_state"] != "passed"
             or report["disposal_state"] != "passed" or result["export"] != report["export"]
+            or report["region_state"] != "passed" or result["delivery"] != report["delivery"]
             or report["qr_probe_status"] != "completed" or report["plan_revision"] != 1
-            or {"analysis_id", "output_path", "output_url"}.intersection(report)
+            or {"analysis_id", "output_path", "output_url", "export_id"}.intersection(report)
+            or "output_path" in result or result["delivery"]["mode"] != "ready"
+            or fetch(result["output_url"].removeprefix("/api/")) != copy.read_bytes()
             or before == report["export"]["sha256"]
             or verify_package.sha256(copy) != report["export"]["sha256"]
             or before != report["export"]["source_sha256"] or before != verify_package.sha256(sample)
-            or not fetch("report?kind=txt&analysis=" + key).strip()):
+            or not fetch(result["reports"]["txt"].removeprefix("/api/")).strip()):
         raise RuntimeError("Downloaded sample or report mismatch")
     batch = out.parent / "已确认副本.zip"
-    batch.write_bytes(fetch("batch", {"items": [
-        {"analysis_id": key, "revision": 1, "sha256": report["export"]["sha256"]},
-    ]}))
+    batch.write_bytes(fetch("batch", {"items": [request]}))
     with zipfile.ZipFile(batch) as bundle:
         if bundle.namelist() != ["photo-01.jpg"] or bundle.read("photo-01.jpg") != copy.read_bytes():
             raise RuntimeError("Batch ZIP differs from the individual download")

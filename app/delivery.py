@@ -1,0 +1,135 @@
+"""One delivery decision and one immutable file identity per completed export."""
+
+from __future__ import annotations
+
+import hashlib
+import uuid
+from dataclasses import dataclass
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+STALE = "副本已过期或已清除，请重新生成"
+CHANGED = "副本或报告已变化，请重新生成"
+
+
+def decide(report: dict[str, Any], image_id: str, verification: dict) -> dict[str, Any]:
+    """Keep the v4 region state separate from the user-facing overall result."""
+    from photocheck.contract import compute_disposal_state
+
+    state = report["region_state"]
+    scan = report.get("full_recheck") or {}
+    hits = scan.get("unplanned")
+    checks = report["checks"]
+    regions = report["plan_regions"]
+    expected = {item["id"] for item in regions}
+    reasons = []
+
+    if (verification.get("image_id") != image_id
+            or verification.get("plan_revision") != report["plan_revision"]
+            or len(checks) != len(regions) or len(expected) != len(regions)
+            or {c.get("region_id") for c in checks} != expected
+            or any(c.get("status") not in {"passed", "failed", "not_run", "not_applicable"}
+                   for c in checks)
+            or state != compute_disposal_state({"items": regions}, checks)):
+        state = "failed"
+        reasons.append("区域复检记录不完整或不一致，请重新生成")
+    elif state == "failed":
+        reasons.append("复检未通过，请检查遮盖范围并重新生成")
+
+    if (scan.get("image_id") != image_id or not isinstance(hits, list)
+            or not isinstance(scan.get("warnings"), list)
+            or not isinstance(scan.get("detections"), list)
+            or scan.get("unplanned_count") != len(hits)
+            or scan.get("retained_count") != len(scan["detections"]) - len(hits)
+            or len(scan["detections"]) < len(hits)):
+        reasons.append("整图重扫结果不完整，请重新生成")
+    if report["undecoded_qr"] or any(item.get("kind") == "qr" for item in hits or []):
+        state = "failed"
+        reasons.append("发现计划外二维码或未遮盖的码区，请补框后重新生成")
+    elif report["qr_probe_status"] != "completed" or report["undecoded_qr"] != []:
+        reasons.append("二维码形状检查未完成，请重新生成")
+    if not report["exiftool"]:
+        reasons.append("请恢复 ExifTool 后重新生成")
+
+    blocked = bool(reasons)
+    if not blocked:
+        if state == "pending":
+            reasons.append("部分区域需要人工复核")
+        if hits:
+            reasons.append("整图重扫有计划外发现")
+        if report["warnings"]:
+            reasons.append("部分检测能力受限")
+    if reasons and state != "failed":
+        state = "pending"
+    if report["decisions"]["retain"]:
+        reasons.append("有主动保留的内容")
+    mode = "blocked" if blocked else "confirm" if reasons else "ready"
+    return {"disposal_state": state, "delivery": {"mode": mode, "reasons": reasons}}
+
+
+def _read(path: Path, digest: str) -> bytes:
+    if path.is_symlink() or not path.is_file():
+        raise FileNotFoundError(STALE)
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(CHANGED)
+    return data
+
+
+@dataclass(frozen=True)
+class Export:
+    """A fresh ID distinguishes retries even for identical pixels and revisions."""
+
+    id: str
+    revision: int
+    mode: str
+    image: Path
+    sha256: str
+    json_path: Path
+    json_sha256: str
+    txt_path: Path
+    txt_sha256: str
+
+    @classmethod
+    def capture(cls, report: dict, image: Path, files: dict[str, Path]) -> Export:
+        return cls(
+            uuid.uuid4().hex, report["plan_revision"], report["delivery"]["mode"],
+            image, report["export"]["sha256"],
+            files["json"], hashlib.sha256(files["json"].read_bytes()).hexdigest(),
+            files["txt"], hashlib.sha256(files["txt"].read_bytes()).hexdigest(),
+        )
+
+    def read(self, kind: str, request: dict) -> bytes:
+        if kind in {"download", "reveal"}:
+            if (type(request.get("revision")) is not int or request["revision"] != self.revision
+                    or request.get("sha256") != self.sha256):
+                raise ValueError(STALE)
+            if self.mode == "confirm" and request.get("confirmed") is not True:
+                raise ValueError("请先核对当前副本并明确确认")
+        if kind not in {"txt", "json"} and self.mode not in {"ready", "confirm"}:
+            raise ValueError("本次结果无法交付，请查看报告并重新生成")
+        # Check the exact bytes returned to the caller. Never reopen a path
+        # after verification to serve a possibly different file.
+        image = _read(self.image, self.sha256)
+        evidence = _read(self.json_path, self.json_sha256)
+        text = _read(self.txt_path, self.txt_sha256)
+        if kind == "json":
+            return evidence
+        if kind == "txt":
+            return text
+        if kind == "preview" and self.mode == "confirm":
+            from PIL import Image
+
+            with Image.open(BytesIO(image)) as opened:
+                opened.thumbnail((1600, 1600))
+                preview = BytesIO()
+                # Composite transparent pixels before encoding the review preview.
+                if opened.mode == "RGBA":
+                    background = Image.new("RGB", opened.size, "white")
+                    background.paste(opened, mask=opened.getchannel("A"))
+                else:
+                    background = opened.convert("RGB")
+                background.save(preview, "JPEG", quality=90)
+                return preview.getvalue()
+        return image

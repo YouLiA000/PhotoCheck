@@ -61,6 +61,7 @@ def test_bad_member_rejected_even_with_matching_digest(tmp_path, extra):
 
 
 @pytest.mark.parametrize("missing", ["docs/功能规格卡_v1.4.md", "runtime/exiftool/exiftool.exe",
+                                     "app/delivery.py", "app/web/batch.js", "app/web/manual.js",
                                      "app/selfcheck.py", "app/web/app.js", "app/samples/demo-03.jpg"])
 def test_incomplete_bundle_fails(tmp_path, missing):
     with pytest.raises(ValueError, match="missing"):

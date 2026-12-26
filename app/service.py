@@ -16,7 +16,7 @@ import hashlib
 import json
 import os
 import re
-import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -24,10 +24,12 @@ import time
 import uuid
 import zipfile
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 from typing import Any, BinaryIO, Iterable, Mapping
+
+from . import delivery
 
 APP_ROOT = Path(__file__).resolve().parent
 VENDOR = APP_ROOT / "vendor"
@@ -102,6 +104,8 @@ class Analysis:
     detections: tuple[dict[str, Any], ...]
     timings: dict[str, float]
     warnings: tuple[str, ...]
+    created_at: float = field(default_factory=time.time)
+    source_sha256: str | None = None
 
 
 class Session:
@@ -111,8 +115,10 @@ class Session:
         self.lock = threading.Lock()
         self.max_analyses = max_analyses
         self.analyses: OrderedDict[str, Analysis] = OrderedDict()
+        # Unfinished writes and failed cleanup stay reachable only by cleanup.
         self.outputs: dict[str, Path] = {}
-        self.reports: dict[str, dict[str, Path]] = {}
+        self.published: dict[str, delivery.Export] = {}
+        self.closing: set[str] = set()
         self.latest_revisions: dict[str, int] = {}
         self.decision_fingerprints: dict[str, str] = {}
         # Remember successful removals briefly so a lost HTTP response can be retried.
@@ -125,7 +131,7 @@ class Session:
         with self.lock:
             if analysis.id not in self.analyses and len(self.analyses) >= self.max_analyses:
                 oldest = next(iter(self.analyses))
-                if not self._cleanup_locked(oldest):
+                if not self._cleanup_locked(oldest, preserve_source=analysis.path):
                     raise RuntimeError("旧任务清理失败，请关闭占用文件的程序后重试")
             self.cleared_ids.pop(analysis.id, None)
             self.analyses[analysis.id] = analysis
@@ -135,24 +141,49 @@ class Session:
     def get(self, source_id: str, analysis_id: str | None = None) -> Analysis:
         with self.lock:
             key = analysis_id or self.last_analysis_id
-            analysis = self.analyses.get(key or "")
-        if analysis is None or analysis.source_id != source_id:
+            analysis = None if key in self.closing else self.analyses.get(key or "")
+        if (analysis is None or analysis.source_id != source_id
+                or analysis.created_at <= time.time() - 86400):
             raise RuntimeError("检测记录不存在或已过期，请重新检测")
         return analysis
 
-    def set_output(self, analysis_id: str, output: Path) -> Path | None:
+    def set_output(self, analysis_id: str, output: Path) -> None:
         with self.lock:
             if analysis_id not in self.analyses:
                 raise RuntimeError("检测记录已过期，请重新检测")
-            previous = self.outputs.get(analysis_id)
             self.outputs[analysis_id] = output
-            return previous
 
-    def set_reports(self, analysis_id: str, files: dict[str, Path]) -> None:
+    def publish(self, analysis_id: str, result: delivery.Export) -> None:
         with self.lock:
-            if analysis_id not in self.analyses:
-                raise RuntimeError("检测记录已过期，请重新检测")
-            self.reports[analysis_id] = files
+            if (analysis_id not in self.analyses or self.outputs.get(analysis_id) != result.image
+                    or result.revision != self.latest_revisions.get(analysis_id)):
+                raise RuntimeError(delivery.STALE)
+            self.published[analysis_id] = result
+
+    def _current(self, key: str) -> delivery.Export:
+        result = self.published.get(key)
+        analysis = self.analyses.get(key)
+        if (not result or not analysis or analysis.created_at <= time.time() - 86400
+                or self.latest_revisions.get(key) != result.revision):
+            raise FileNotFoundError(delivery.STALE)
+        return result
+
+    def read_export(self, request: dict, kind: str) -> tuple[Path, bytes]:
+        key = request.get("analysis_id")
+        if not isinstance(key, str) or not key:
+            raise ValueError(delivery.STALE)
+        with self.lock:
+            result = self._current(key)
+            if result.id != request.get("export_id"):
+                raise ValueError(delivery.STALE)
+            return result.image, result.read(kind, request)
+
+    def revoke(self, analysis_id: str, export_id: str) -> None:
+        """A late edit must never revoke a newer result for the same photo."""
+        with self.lock:
+            current = self.published.get(analysis_id)
+            if current and current.id == export_id:
+                self.published.pop(analysis_id)
 
     def accept_revision(self, analysis_id: str, revision: int, fingerprint: str) -> None:
         """Reject a plan older than one already processed for this analysis."""
@@ -188,29 +219,25 @@ class Session:
 
     def report(self, kind: str, analysis_id: str | None = None) -> Path:
         with self.lock:
-            key = analysis_id or self.last_analysis_id
-            files = self.reports.get(key or "")
-        if not files or kind not in files:
-            raise FileNotFoundError("这份报告还没生成，请先执行一次处置")
-        path = files[kind]
-        if not path.is_file():
+            result = self._current(analysis_id or self.last_analysis_id or "")
+        path = {"json": result.json_path, "txt": result.txt_path}.get(kind)
+        if path is None or not path.is_file():
             raise FileNotFoundError("报告文件已被删除，请重新生成")
         return path
 
     def output(self, analysis_id: str | None = None) -> Path:
         with self.lock:
-            key = analysis_id or self.last_analysis_id
-            path = self.outputs.get(key or "")
-        if path is None or not path.is_file():
+            path = self._current(analysis_id or self.last_analysis_id or "").image
+        if not path.is_file():
             raise FileNotFoundError("这张图的脱敏副本尚未生成，请先生成")
         return path
 
     def invalidate_results(self, analysis_id: str) -> None:
         """Never lose the path to an old run if a file is still in use."""
         with self.lock:
-            self.reports.pop(analysis_id, None)
+            self.published.pop(analysis_id, None)
             output = self.outputs.get(analysis_id)
-            if output is not None and not _remove_output_dir(output.parent):
+            if output is not None and not _remove_output_dir(output.parent, output):
                 raise RuntimeError("上次导出清理失败，请关闭占用文件的程序后重试")
             self.outputs.pop(analysis_id, None)
 
@@ -220,25 +247,32 @@ class Session:
                 return {"cleared": False, "already_cleared": analysis_id in self.cleared_ids}
             return {"cleared": self._cleanup_locked(analysis_id)}
 
-    def _cleanup_locked(self, analysis_id: str) -> bool:
-        """Keep every lookup until all files are gone, including on partial failure."""
+    def _cleanup_locked(self, analysis_id: str, preserve_source: Path | None = None) -> bool:
+        """Revoke immediately. Retain cleanup targets on partial failure."""
         analysis = self.analyses[analysis_id]
+        self.closing.add(analysis_id)
+        self.published.pop(analysis_id, None)
         output = self.outputs.get(analysis_id)
         try:
-            if output is not None and not _remove_output_dir(output.parent):
+            if output is not None and not _remove_output_dir(output.parent, output):
                 return False
-            if analysis.source_id.startswith("upload:"):
-                source = analysis.path
-                if not _is_within(source, UPLOADS):
-                    return False
-                source.unlink(missing_ok=True)
-                source.with_suffix(".name").unlink(missing_ok=True)
+            if analysis.source_id.startswith("upload:") and analysis.path != preserve_source and not any(
+                other.id != analysis_id and other.path == analysis.path
+                for other in self.analyses.values()
+            ):
+                for source in (analysis.path, analysis.path.with_suffix(".name")):
+                    try:
+                        if not _plain_child(source, UPLOADS):
+                            return False
+                        source.unlink()
+                    except FileNotFoundError:
+                        continue
         except OSError:
             return False
 
         self.analyses.pop(analysis_id)
+        self.closing.discard(analysis_id)
         self.outputs.pop(analysis_id, None)
-        self.reports.pop(analysis_id, None)
         self.latest_revisions.pop(analysis_id, None)
         self.decision_fingerprints.pop(analysis_id, None)
         if self.last_analysis_id == analysis_id:
@@ -251,9 +285,10 @@ class Session:
     def clear(self) -> None:
         with self.lock:
             self.analyses.clear()
+            self.closing.clear()
             self.cleared_ids.clear()
             self.outputs.clear()
-            self.reports.clear()
+            self.published.clear()
             self.latest_revisions.clear()
             self.decision_fingerprints.clear()
             self.last_analysis_id = None
@@ -290,13 +325,13 @@ def resolve_source(source_id: str) -> Path:
                 path = SAMPLES_DIR / row["file"]
                 if path.is_file():
                     return path
-        raise FileNotFoundError(f"示例图不存在：{key}")
+        raise FileNotFoundError("示例图不存在")
     if kind == "upload":
         if not re.fullmatch(r"[0-9a-f]{32}", key):
             raise ValueError("上传标识不合法")
         for suffix in (".jpg", ".png", ".webp", ".bmp"):
             path = UPLOADS / f"{key}{suffix}"
-            if path.is_file():
+            if path.is_file() and _plain_child(path, UPLOADS):
                 return path
         raise FileNotFoundError("上传文件不存在或已清除")
     raise ValueError("来源格式不合法")
@@ -402,6 +437,7 @@ def detect(source_id: str) -> dict[str, Any]:
         detections=copy.deepcopy(detections),
         timings=dict(envelope.timings_ms),
         warnings=tuple(envelope.warnings),
+        source_sha256=getattr(ingested, "source_sha256", None),
     )
     SESSION.add(analysis)
     SESSION.warm = True
@@ -413,7 +449,7 @@ def detect(source_id: str) -> dict[str, Any]:
         "image_id": image_id,
         "width": descriptor["width"],
         "height": descriptor["height"],
-        "image_url": f"/api/source-image?source={source_id}&v={int(time.time() * 1000)}",
+        "image_url": f"/api/source-image?source={source_id}&analysis={analysis.id}",
         "detections": [_public_detection(d) for d in detections],
         "meta_count": len([d for d in detections if d["kind"] == "meta"]),
         "actionable_count": len(actionable),
@@ -443,7 +479,7 @@ def _clamp_manual_box(box: Any, width: int, height: int) -> tuple[list[int], str
         raise ValueError("补框坐标必须是有限数字") from None
     box_method = str(box.get("method") or "solid")
     if box_method not in METHODS:
-        raise ValueError(f"不支持的遮盖方式：{box_method}")
+        raise ValueError("不支持的遮盖方式")
     if w <= 0 or h <= 0:
         raise ValueError("补框宽高必须大于 0")
     ix1, iy1 = max(0, x), max(0, y)
@@ -603,6 +639,33 @@ def _retained_qr_boxes(
     return boxes
 
 
+def _matches_one_retained_qr(box: list[int], retained: list[list[int]], matched: set[int]) -> bool:
+    matches = [i for i, saved in enumerate(retained) if _bbox_iou(box, saved) >= IOU_MATCH_THRESHOLD]
+    if len(matches) != 1 or matches[0] in matched:
+        return False
+    matched.add(matches[0])
+    return True
+
+
+def _review_decoded_qr(scan, detections, decisions):
+    """Keep all unplanned hits. A retained code cannot excuse two decoded hits."""
+    if not scan or not scan.get("retained_count") or not isinstance(scan.get("unplanned"), list):
+        return scan
+    retained = _retained_qr_boxes(detections, decisions)
+    matched: set[int] = set()
+    extra = []
+    for hit in scan.get("detections") or []:
+        if hit.get("kind") != "qr" or hit in scan["unplanned"]:
+            continue
+        if not hit.get("bbox") or not _matches_one_retained_qr(hit["bbox"], retained, matched):
+            extra.append(hit)
+    if not extra:
+        return scan
+    return {**scan, "unplanned": [*scan["unplanned"], *extra],
+            "unplanned_count": scan["unplanned_count"] + len(extra),
+            "retained_count": scan["retained_count"] - len(extra)}
+
+
 def _find_uncovered_qr_like(
     output_path: Path,
     plan: dict[str, Any],
@@ -634,6 +697,7 @@ def _find_uncovered_qr_like(
     covered = [item["bbox"] for item in plan.get("items", []) if item.get("bbox")]
     retained = _retained_qr_boxes(detections, decisions)
     found: list[list[int]] = []
+    matched: set[int] = set()
     for quad in points.reshape(-1, 4, 2):
         xs = [float(p[0]) for p in quad]
         ys = [float(p[1]) for p in quad]
@@ -642,44 +706,10 @@ def _find_uncovered_qr_like(
             return "failed", found
         if any(_overlap_ratio(box, c) >= 0.95 for c in covered):
             continue
-        if any(_bbox_iou(box, r) >= IOU_MATCH_THRESHOLD for r in retained):
+        if _matches_one_retained_qr(box, retained, matched):
             continue
         found.append(box)
     return "completed", found
-
-
-def _qr_review_state(report: dict[str, Any]) -> str:
-    """Combine uncovered shapes with QR hits outside the retained detections."""
-    recheck = report.get("full_recheck") or {}
-    if report.get("undecoded_qr") or any(
-        item.get("kind") == "qr" for item in recheck.get("unplanned", [])
-    ):
-        return "failed"
-    if report.get("qr_probe_status") != "completed" or report.get("undecoded_qr") != []:
-        return "pending"
-    return "passed"
-
-
-def _finalize_verification(
-    verification: dict[str, Any], full_recheck: dict[str, Any] | None,
-    qr_status: str, qr_boxes: list[list[int]],
-) -> dict[str, Any]:
-    """Aggregate the app report without fabricating a region in the v4 plan."""
-    report = {
-        "checks": verification.get("checks", []),
-        "residuals": verification.get("residuals", []),
-        "full_recheck": full_recheck,
-        "qr_probe_status": qr_status,
-        "undecoded_qr": qr_boxes,
-    }
-    state = verification.get("disposal_state")
-    qr_state = _qr_review_state(report)
-    if qr_state == "failed" or state not in {"passed", "pending", "not_applicable"}:
-        state = "failed"
-    elif qr_state == "pending":
-        state = "pending"
-    report["disposal_state"] = state
-    return report
 
 
 def process(
@@ -690,8 +720,8 @@ def process(
     analysis_id: str | None = None,
     revision: int | None = None,
 ) -> dict[str, Any]:
-    if method not in METHODS:
-        raise ValueError(f"不支持的遮盖方式：{method}")
+    if not isinstance(method, str) or method not in METHODS:
+        raise ValueError("不支持的遮盖方式")
     if not isinstance(selected_ids, list) or not all(isinstance(x, str) for x in selected_ids):
         raise ValueError("选中项必须是字符串列表")
     if manual_boxes is not None and not isinstance(manual_boxes, list):
@@ -702,19 +732,6 @@ def process(
         raise ValueError("revision 必须是大于等于 1 的整数")
 
     analysis = SESSION.get(source_id, analysis_id)
-    fingerprint_payload = {
-        "selected_ids": sorted(selected_ids),
-        "method": method,
-        "manual_boxes": manual_boxes or [],
-    }
-    fingerprint = hashlib.sha256(
-        json.dumps(fingerprint_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    ).hexdigest()
-    if revision is None:
-        revision = SESSION.allocate_revision(analysis.id, fingerprint)
-    else:
-        SESSION.accept_revision(analysis.id, revision, fingerprint)
-    SESSION.invalidate_results(analysis.id)
     descriptor = copy.deepcopy(analysis.descriptor)
     detections = copy.deepcopy(list(analysis.detections))
     path = analysis.path
@@ -724,7 +741,28 @@ def process(
     detections = _prepare_redaction_boxes(detections, descriptor["width"], descriptor["height"])
 
     actionable = {d["id"] for d in detections if d["kind"] != "meta"}
-    chosen = set(selected_ids) & actionable
+    chosen = set(selected_ids)
+    if not chosen <= actionable:
+        raise ValueError("选择的项目不属于本次检测，请重新检测")
+
+    manual_regions = []
+    for index, box in enumerate(manual_boxes or [], start=1):
+        bbox, box_method = _clamp_manual_box(box, descriptor["width"], descriptor["height"])
+        manual_regions.append({"id": f"manual-{index:03d}", "bbox": bbox, "method": box_method})
+
+    fingerprint_payload = {
+        "selected_ids": sorted(chosen),
+        "method": method,
+        "manual_boxes": manual_regions,
+    }
+    fingerprint = hashlib.sha256(
+        json.dumps(fingerprint_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    if revision is None:
+        revision = SESSION.allocate_revision(analysis.id, fingerprint)
+    else:
+        SESSION.accept_revision(analysis.id, revision, fingerprint)
+    SESSION.invalidate_results(analysis.id)
 
     decisions = [
         {
@@ -739,17 +777,15 @@ def process(
         if det["kind"] != "meta"
     ]
 
-    manual_regions = []
-    for index, box in enumerate(manual_boxes or [], start=1):
-        bbox, box_method = _clamp_manual_box(box, descriptor["width"], descriptor["height"])
-        manual_regions.append({"id": f"manual-{index:03d}", "bbox": bbox, "method": box_method})
-
     out_dir = OUTPUTS / f"run-{uuid.uuid4().hex[:8]}"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=False)
 
     started = time.perf_counter()
+    SESSION.set_output(analysis.id, out_dir / ".incomplete")
     try:
         with ingest_image(path, exiftool_path=_EXIFTOOL) as ingested:
+            if analysis.source_sha256 and ingested.source_sha256 != analysis.source_sha256:
+                raise ValueError("上传副本已变化，请重新检测")
             plan = build_redaction_plan(
                 descriptor,
                 detections,
@@ -767,24 +803,32 @@ def process(
                 exiftool_path=_EXIFTOOL,
                 run_full_recheck=True,
             )
+        output = Path(result.export.output_path)
+        if output.parent != out_dir or not output.is_file():
+            raise ValueError("副本写入失败，请重新生成")
+        SESSION.set_output(analysis.id, output)
+        return _complete_export(analysis, plan, decisions, detections, result, output, started)
     except Exception:
-        shutil.rmtree(out_dir, ignore_errors=True)
+        SESSION.invalidate_results(analysis.id)
         raise
-    elapsed = (time.perf_counter() - started) * 1000
 
-    output = Path(result.export.output_path)
-    previous_output = SESSION.set_output(analysis.id, output)
-    if previous_output is not None and previous_output.parent != output.parent:
-        _remove_output_dir(previous_output.parent)
+
+def _complete_export(analysis, plan, decisions, detections, result, output, started):
+    """Publish only after all probes and both report writes have succeeded."""
+    if hashlib.sha256(output.read_bytes()).hexdigest() != result.export.output_sha256:
+        raise ValueError(delivery.CHANGED)
     qr_status, qr_boxes = _find_uncovered_qr_like(
         output, plan, detections=detections, decisions=decisions
     )
-    verification = _finalize_verification(
-        result.verification or {}, result.full_recheck, qr_status, qr_boxes
-    )
+    verification = result.verification or {}
     report = {
         "analysis_id": analysis.id,
-        **verification,
+        "region_state": verification.get("disposal_state"),
+        "checks": verification.get("checks", []),
+        "residuals": verification.get("residuals", []),
+        "full_recheck": _review_decoded_qr(result.full_recheck, detections, decisions),
+        "qr_probe_status": qr_status,
+        "undecoded_qr": qr_boxes,
         "export": {
             "name": output.name,
             "sha256": result.export.output_sha256,
@@ -804,20 +848,25 @@ def process(
             }
             for item in plan.get("items", [])
         ],
-        "decisions": {"redact": len(chosen), "retain": len(actionable) - len(chosen)},
-        "manual_regions": len(manual_regions),
+        "decisions": {action: sum(d["action"] == action for d in decisions)
+                      for action in ("redact", "retain")},
+        "manual_regions": sum(item["finding_id"] is None for item in plan.get("items", [])),
         "plan_revision": plan["revision"],
-        "elapsed_ms": round(elapsed),
+        "elapsed_ms": round((time.perf_counter() - started) * 1000),
         "warnings": [*analysis.warnings, *(result.full_recheck or {}).get("warnings", [])],
         "output_path": str(output),
-        "output_url": f"/api/output-image?analysis={analysis.id}&v={int(time.time() * 1000)}",
         "exiftool": _EXIFTOOL is not None,
     }
-    files = _write_reports(out_dir, report, descriptor)
-    SESSION.set_reports(analysis.id, files)
+    report.update(delivery.decide(report, analysis.descriptor["image_id"], verification))
+    files = _write_reports(output.parent, report, analysis.descriptor)
+    snapshot = delivery.Export.capture(report, output, files)
+    SESSION.publish(analysis.id, snapshot)
+    query = f"analysis={analysis.id}&export_id={snapshot.id}"
+    report["export_id"] = snapshot.id
+    report["output_url"] = f"/api/preview?{query}" if snapshot.mode != "blocked" else None
     report["reports"] = {
-        "json": f"/api/report?kind=json&analysis={analysis.id}",
-        "txt": f"/api/report?kind=txt&analysis={analysis.id}",
+        "json": f"/api/report?kind=json&{query}",
+        "txt": f"/api/report?kind=txt&{query}",
     }
     return report
 
@@ -834,6 +883,7 @@ def _write_reports(out_dir: Path, report: dict[str, Any], descriptor: dict[str, 
         "disposal_state", "checks", "residuals", "full_recheck", "export",
         "plan_items", "plan_regions", "decisions", "manual_regions", "plan_revision",
         "elapsed_ms", "warnings", "qr_probe_status", "undecoded_qr", "exiftool",
+        "region_state", "delivery",
     )
     payload = {key: report[key] for key in fields if key in report}
     payload["image"] = {
@@ -857,6 +907,10 @@ def _write_reports(out_dir: Path, report: dict[str, Any], descriptor: dict[str, 
         f"图片：{payload['image'].get('image_id')}　"
         f"{payload['image'].get('width')}×{payload['image'].get('height')}",
         f"处置状态：{state}",
+        f"计划版本：{payload.get('plan_revision', '—')}",
+        "交付条件：" + {"ready": "可保存副本", "confirm": "须人工核对后确认",
+                        "blocked": "暂停交付"}.get(payload.get("delivery", {}).get("mode"), "未记录"),
+        *[f"  {reason}" for reason in payload.get("delivery", {}).get("reasons", [])],
         "",
         "计划",
         "-" * 40,
@@ -872,7 +926,7 @@ def _write_reports(out_dir: Path, report: dict[str, Any], descriptor: dict[str, 
                     "solid_black_region_structural_only": "纯色块结构复核（语义未验证）",
                     "semantic_verifier_pending": "语义待确认"}
     status_label = {"passed": "本区域未发现残留", "pending": "待确认", "failed": "未通过",
-                    "not_applicable": "不适用"}
+                    "not_applicable": "需人工确认", "not_run": "未执行"}
     for check in payload.get("checks", []):
         region = str(check.get("region_id", "")).replace("redact:", "")
         lines.append(
@@ -880,7 +934,7 @@ def _write_reports(out_dir: Path, report: dict[str, Any], descriptor: dict[str, 
             f"　{status_label.get(check.get('status'), check.get('status'))}"
         )
     if not payload.get("checks"):
-        lines.append("  （无计划区域，仅清除元数据）")
+        lines.append("  （缺少区域复检记录）" if payload["plan_items"] else "  （无计划区域，仅清除元数据）")
 
     fr = payload.get("full_recheck") or {}
     lines += [
@@ -929,23 +983,8 @@ def write_batch_zip(items: list[dict[str, Any]], stream: BinaryIO) -> None:
             if not isinstance(key, str) or not key or key in seen:
                 raise ValueError("检测记录为空或重复")
             seen.add(key)
-            path = SESSION.output(key)
-            report = json.loads(SESSION.report("json", key).read_text(encoding="utf-8"))
-            revision = item.get("revision")
-            if (
-                type(revision) is not int or revision != report.get("plan_revision")
-                or report.get("disposal_state") not in {"passed", "pending", "not_applicable"}
-                or _qr_review_state(report) != "passed"
-                or path.suffix.lower() not in UPLOAD_FORMATS.values()
-            ):
-                raise ValueError(f"第 {index} 张副本已过期或未通过，请重新处理")
-            digest = hashlib.sha256()
-            with path.open("rb") as src, archive.open(f"photo-{index:02d}{path.suffix}", "w") as dst:
-                while chunk := src.read(1024 * 1024):
-                    digest.update(chunk)
-                    dst.write(chunk)
-            if not digest.hexdigest() == item.get("sha256") == report["export"]["sha256"]:
-                raise ValueError(f"第 {index} 张副本内容已变化，请重新生成")
+            path, image = SESSION.read_export(item, "download")
+            archive.writestr(f"photo-{index:02d}{path.suffix}", image)
 
 
 def output_image(analysis_id: str | None = None) -> Path:
@@ -956,17 +995,11 @@ def report_file(kind: str, analysis_id: str | None = None) -> Path:
     return SESSION.report(kind, analysis_id)
 
 
-def reveal_in_explorer(analysis_id: str | None = None) -> str:
-    """在资源管理器里定位导出文件。
-
-    浏览器没法打开本地文件夹，但这个程序就跑在本机——直接把窗口弹出来，
-    用户不用去猜 work\\outputs 在哪。
-    """
-    path = SESSION.output(analysis_id)
-    if hasattr(os, "startfile"):
-        os.startfile(str(path.parent))  # noqa: S606 - 本地桌面功能，路径来自服务端自身
-        return str(path.parent)
-    return str(path.parent)
+def reveal_in_explorer(request: dict) -> None:
+    path, _ = SESSION.read_export(request, "reveal")
+    if not hasattr(os, "startfile"):
+        raise RuntimeError("当前系统无法打开文件夹")
+    os.startfile(str(path.parent))  # noqa: S606 - validated local output directory
 
 
 def _is_within(path: Path, root: Path) -> bool:
@@ -977,24 +1010,64 @@ def _is_within(path: Path, root: Path) -> bool:
         return False
 
 
-def _remove_output_dir(directory: Path) -> bool:
-    """A retry may find an already removed directory after an upload deletion failed."""
-    if directory == OUTPUTS or not _is_within(directory, OUTPUTS):
-        return False
-    try:
-        shutil.rmtree(directory)
-    except FileNotFoundError:
-        # A missing child during rmtree does not imply the parent was removed.
-        pass
-    except OSError:
-        return False
-    try:
-        directory.stat()
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
+def _is_link(path: Path) -> bool:
+    info = path.lstat()
+    return bool(stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _plain_child(path: Path, parent: Path) -> bool:
+    """Refuse links and Windows reparse points, even those inside work/."""
+    return (path.parent == parent and not _is_link(parent) and not _is_link(path)
+            and _is_within(path, parent))
+
+
+_OUTPUT_NAME = re.compile(r"photocheck-[0-9a-f]{32}\.(jpg|png)")
+
+
+def _orphan_report(path: Path) -> bool:
+    """A generic filename in an old folder is insufficient proof of ownership."""
+    if path.name == "report.txt":
+        with path.open("rb") as stream:
+            return stream.read(128).startswith("PhotoCheck 处置报告".encode())
+    if path.name == "report.json" and path.stat().st_size < 8 * 1024 * 1024:
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+            return ("plan_revision" in report and "image" in report
+                    and bool(_OUTPUT_NAME.fullmatch(report["export"]["name"])))
+        except (ValueError, KeyError, TypeError):
+            pass
     return False
+
+
+def _remove_output_dir(directory: Path, tracked: Path | None = None, *, cutoff=None) -> bool:
+    """Delete known files only. Keep foreign files, subdirectories and links."""
+    try:
+        if not _plain_child(directory, OUTPUTS) or not directory.is_dir():
+            return False
+        for path in directory.iterdir():
+            if not _plain_child(path, directory) or not path.is_file():
+                if path == tracked or path.name in {"report.json", "report.txt"}:
+                    return False
+                continue
+            if tracked is None:
+                if cutoff is None or path.stat().st_mtime >= cutoff:
+                    continue
+                if not _OUTPUT_NAME.fullmatch(path.name) and not _orphan_report(path):
+                    continue
+            elif tracked.name == ".incomplete":
+                if not _OUTPUT_NAME.fullmatch(path.name):
+                    continue
+            elif path != tracked and path.name not in {"report.json", "report.txt"}:
+                continue
+            path.unlink(missing_ok=True)
+        if not any(directory.iterdir()):
+            directory.rmdir()
+        return True
+    except FileNotFoundError:
+        return not directory.exists()
+    except (OSError, ValueError):
+        return False
 
 
 def cleanup_analysis(analysis_id: str) -> dict[str, bool]:
@@ -1015,29 +1088,32 @@ def purge_stale_work(max_age_hours: int = 24) -> int:
         raise ValueError("max_age_hours must be a positive integer")
     cutoff = time.time() - max_age_hours * 3600
     removed = 0
-    for base in (UPLOADS, OUTPUTS):
-        if not base.is_dir():
-            continue
-        for child in base.iterdir():
-            try:
-                if base == UPLOADS:
-                    if not child.is_file() or not re.fullmatch(
+    with SESSION.lock:
+        for key, record in list(SESSION.analyses.items()):
+            if record.created_at <= cutoff and SESSION._cleanup_locked(key):
+                removed += 1
+        # A blocked cleanup must remain retryable. The sweep also must not
+        # remove an upload that is still shared by a second analysis.
+        live = {a.path for a in SESSION.analyses.values()}
+        live.update(path.with_suffix(".name") for path in list(live))
+        live.update(path.parent for path in SESSION.outputs.values())
+        for base in (UPLOADS, OUTPUTS):
+            if not base.is_dir() or _is_link(base):
+                continue
+            for child in base.iterdir():
+                try:
+                    if child in live or not _plain_child(child, base) or child.stat().st_mtime >= cutoff:
+                        continue
+                    if base == UPLOADS and child.is_file() and re.fullmatch(
                         r"[0-9a-f]{32}\.(jpg|png|webp|bmp|name)", child.name
                     ):
-                        continue
-                elif not child.is_dir() or not re.fullmatch(r"run-[0-9a-f]{8}", child.name):
+                        child.unlink()
+                        removed += 1
+                    elif base == OUTPUTS and re.fullmatch(r"run-[0-9a-f]{8}", child.name):
+                        if _remove_output_dir(child, cutoff=cutoff) and not child.exists():
+                            removed += 1
+                except OSError:
                     continue
-                if not _is_within(child, base) or child == base:
-                    continue
-                if child.stat().st_mtime >= cutoff:
-                    continue
-                if child.is_dir():
-                    shutil.rmtree(child)
-                else:
-                    child.unlink()
-                removed += 1
-            except OSError:
-                continue
     return removed
 
 
