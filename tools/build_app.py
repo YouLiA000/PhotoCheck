@@ -20,7 +20,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import shutil
@@ -28,12 +27,17 @@ import socket
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import time
-import urllib.error
 import urllib.request
 import zipfile
 from datetime import datetime
 from pathlib import Path
+
+if __package__:
+    from . import verify_package
+else:
+    import verify_package
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE_PYTHON = Path(sys.base_prefix)
@@ -59,7 +63,7 @@ BLOCK = {
     "PyInstaller", "pyinstaller_hooks_contrib", "altgraph", "pefile",
     "pywin32_ctypes", "win32ctypes", "ordlookup",
     # 其他本项目不用的
-    "pip", "ruff", "opentelemetry", "opentelemetry_api", "pytesseract",
+    "pip", "pytest", "_pytest", "ruff", "opentelemetry", "opentelemetry_api", "pytesseract",
     "__pycache__",
 }
 
@@ -120,7 +124,8 @@ def write_launchers(out: Path) -> None:
     launcher = (
         "@echo off\r\n"
         "chcp 65001 >nul\r\n"
-        "cd /d \"%~dp0\"\r\n"
+        "setlocal DisableDelayedExpansion\r\n"
+        "cd /d \"%~dp0\" || exit /b 1\r\n"
         "if not exist \"runtime\\python.exe\" goto :missing_runtime\r\n"
         "if not exist \"runtime\\python311.dll\" goto :missing_runtime\r\n"
         "if not exist \"runtime\\Lib\\site-packages\" goto :missing_runtime\r\n"
@@ -129,11 +134,11 @@ def write_launchers(out: Path) -> None:
         "set \"PYTHONDONTWRITEBYTECODE=1\"\r\n"
         "set \"PYTHONUTF8=1\"\r\n"
         "echo Starting PhotoCheck ...\r\n"
-        "runtime\\python.exe app\\main.py\r\n"
+        "runtime\\python.exe -I -B -X utf8 app\\main.py\r\n"
         "set \"PHOTOCHECK_EXIT=%ERRORLEVEL%\"\r\n"
         "if not \"%PHOTOCHECK_EXIT%\"==\"0\" (\r\n"
         "  echo.\r\n"
-        "  echo Startup failed. Run Check.bat and send the complete output.\r\n"
+        "  echo Startup failed. Run Check.bat and check the FAIL lines.\r\n"
         "  pause\r\n"
         ")\r\n"
         "exit /b %PHOTOCHECK_EXIT%\r\n"
@@ -150,19 +155,20 @@ def write_launchers(out: Path) -> None:
     checker = (
         "@echo off\r\n"
         "chcp 65001 >nul\r\n"
-        "cd /d \"%~dp0\"\r\n"
+        "setlocal DisableDelayedExpansion\r\n"
+        "cd /d \"%~dp0\" || exit /b 1\r\n"
         "if not exist \"runtime\\python.exe\" (\r\n"
         "  echo [ERROR] runtime\\python.exe is missing. Extract the whole ZIP first.\r\n"
-        "  pause\r\n"
+        "  if /i not \"%~1\"==\"--no-pause\" pause\r\n"
         "  exit /b 1\r\n"
         ")\r\n"
         "set \"PHOTOCHECK_EXIFTOOL=%~dp0runtime\\exiftool\\exiftool.exe\"\r\n"
         "set \"PYTHONNOUSERSITE=1\"\r\n"
         "set \"PYTHONDONTWRITEBYTECODE=1\"\r\n"
         "set \"PYTHONUTF8=1\"\r\n"
-        "runtime\\python.exe app\\selfcheck.py\r\n"
+        "runtime\\python.exe -I -B -X utf8 app\\selfcheck.py\r\n"
         "set \"PHOTOCHECK_EXIT=%ERRORLEVEL%\"\r\n"
-        "pause\r\n"
+        "if /i not \"%~1\"==\"--no-pause\" pause\r\n"
         "exit /b %PHOTOCHECK_EXIT%\r\n"
     )
     for name in ("自检.bat", "Check.bat"):
@@ -174,7 +180,7 @@ def write_launchers(out: Path) -> None:
         "1. Extract the ENTIRE ZIP to a writable folder.\r\n"
         "2. Double-click Start.bat (or the Chinese-named launcher).\r\n"
         "3. Keep the console window open while using the app.\r\n"
-        "4. If it does not start, run Check.bat and send the complete output.\r\n\r\n"
+        "4. If it does not start, run Check.bat and check the FAIL lines.\r\n\r\n"
         "Do not run the launcher directly from inside the ZIP.\r\n"
         "Windows 10/11 64-bit is supported. Python does not need to be installed.\r\n",
         encoding="ascii",
@@ -186,7 +192,7 @@ USAGE = """PhotoCheck · 照片隐私体检  v1.0
 =====================================
 
 【怎么用】
-1. 解压到一个可写目录；建议使用短英文路径，例如 D:\\PhotoCheck_App
+1. 解压到一个可写目录；建议使用较短的路径，例如 D:\\PhotoCheck_App
 2. 双击「启动.bat」
 3. 稍等 2-5 秒，浏览器会自动打开 http://127.0.0.1:7861/
 4. 关闭那个黑色命令行窗口，程序就退出了
@@ -201,17 +207,20 @@ USAGE = """PhotoCheck · 照片隐私体检  v1.0
 
 【隐私说明】
 · 全程在本机运行，**不联网、不上传任何图片**
-· 上传副本和处理产物只写在本目录的 work\\ 下，随时可以整个删掉
+· 临时文件默认保存在 work\\，目录不可写时会使用系统临时目录。请先另存成品和报告。
 · 界面上显示的号码一律是掩码（例如 177****4805）
 · `passed` 只表示本次计划区域与同管线整图复检未发现残留，不是安全承诺
 
 【打不开怎么办】
 先双击「自检.bat」，它会逐项检查：解释器 / 依赖 / 检测器 / ExifTool / 端到端检测。
-把输出截图发给开发者即可。
+[FAIL] 表示检查未通过，[WARN] 表示运行环境有变化。
+· ExifTool missing → 从同一发行包重新完整解压 runtime\\exiftool
+· Access denied → 关闭占用文件的程序，换到可写目录重试
+· Sample cleanup failed → 关闭占用示例副本的程序后再试
 
 常见原因：
 · 解压到了 Program Files 之类没有写权限的目录 → 换到一个可写目录
-· 杀毒软件拦截了 runtime\\python.exe → 加入信任
+· 杀毒软件拦截了 runtime\\python.exe → 核对官方发布摘要和拦截记录
 · 端口被占用 → 程序会自动换端口，看命令行里打印的地址
 
 【系统要求】
@@ -221,9 +230,8 @@ Windows 10/11 64 位 · 内存 4GB+ · 磁盘 1GB · 不需要装 Python · 不�
 
 def write_docs(out: Path) -> None:
     (out / "使用说明.txt").write_text(USAGE, encoding="utf-8", newline="\r\n")
-    readme = ROOT / "README.md"
-    if readme.is_file():
-        shutil.copy2(readme, out / "README.md")
+    for filename in ("README.md", "README.en.md"):
+        shutil.copy2(ROOT / filename, out / filename)
     manual = ROOT / "docs" / "PhotoCheck_成品说明_2026-11-13.md"
     if manual.is_file():
         shutil.copy2(manual, out / "项目说明.md")
@@ -235,6 +243,7 @@ def write_docs(out: Path) -> None:
         "标注指南_R-01_v1.md",
         "R03导出图复检_2026-11-08.md",
         "R05发布清单与复现说明_2026-11-22.md",
+        "R05发布记录_2026-11-22.md",
     ):
         source = ROOT / "docs" / relative
         if source.is_file():
@@ -247,10 +256,6 @@ def write_docs(out: Path) -> None:
 
 def _prune_build_tree(out: Path) -> None:
     """Remove tests, caches and non-runtime vendored material from the build."""
-
-    work = out / "work"
-    if work.exists():
-        shutil.rmtree(work)
 
     for path in sorted(out.rglob("*"), reverse=True):
         if path.is_dir() and path.name in {"__pycache__", ".pytest_cache"}:
@@ -290,113 +295,120 @@ def _runtime_debris(out: Path) -> list[str]:
 
 
 def _missing_required(out: Path) -> list[str]:
-    required = (
-        "启动.bat",
-        "Start.bat",
-        "自检.bat",
-        "Check.bat",
-        "README_FIRST.txt",
-        "使用说明.txt",
-        "项目说明.md",
-        "app/main.py",
-        "app/selfcheck.py",
-        "runtime/python.exe",
-        "runtime/msvcr120.dll",
-        "runtime/exiftool/exiftool.exe",
-        "docs/功能规格卡_v1.4.md",
-        "requirements.txt",
-    )
-    return [name for name in required if not (out / name).is_file()]
+    return [name for name in verify_package.REQUIRED if not (out / name).is_file()]
+
+
+def _check_download(port: int, out: Path, opener) -> None:
+    """Save the actual HTTP response outside work/ and match both file hashes."""
+    origin = f"http://127.0.0.1:{port}"
+
+    def fetch(route, payload=None):
+        upload = isinstance(payload, bytes)
+        req = urllib.request.Request(
+            origin + "/api/" + route,
+            data=payload if upload or payload is None else json.dumps(payload).encode(),
+            headers={"Content-Type": "application/octet-stream" if upload else "application/json",
+                     "Origin": origin},
+        )
+        with opener.open(req, timeout=120) as response:
+            return response.read()
+
+    with opener.open(origin + "/", timeout=10) as page:
+        html = page.read()
+    for asset in ("style.css", "app.js", "batch.js", "manual.js"):
+        route = "/static/" + asset
+        with opener.open(origin + route, timeout=10) as response:
+            data = response.read()
+        if not data or route.encode() not in html or data != (out / "app/web" / asset).read_bytes():
+            raise RuntimeError("Portable web asset missing or inconsistent: " + asset)
+
+    sample = out / "app/samples/demo-03.jpg"
+    before = verify_package.sha256(sample)
+    detection = json.loads(fetch("analyze-upload", sample.read_bytes()))
+    key = detection["analysis_id"]
+    selected = [d["id"] for d in detection["detections"] if d["kind"] != "meta"]
+    result = json.loads(fetch("process", {
+        "source_id": detection["source_id"], "analysis_id": key, "revision": 1,
+        "method": "solid", "selected_ids": selected,
+    }))
+    copy = out.parent / "另存副本.jpg"
+    copy.write_bytes(fetch("output-image?analysis=" + key))
+    report = json.loads(fetch("report?kind=json&analysis=" + key))
+    if (not selected or result["disposal_state"] != "passed"
+            or report["disposal_state"] != "passed" or result["export"] != report["export"]
+            or report["qr_probe_status"] != "completed" or report["plan_revision"] != 1
+            or {"analysis_id", "output_path", "output_url"}.intersection(report)
+            or before == report["export"]["sha256"]
+            or verify_package.sha256(copy) != report["export"]["sha256"]
+            or before != report["export"]["source_sha256"] or before != verify_package.sha256(sample)
+            or not fetch("report?kind=txt&analysis=" + key).strip()):
+        raise RuntimeError("Downloaded sample or report mismatch")
+    batch = out.parent / "已确认副本.zip"
+    batch.write_bytes(fetch("batch", {"items": [
+        {"analysis_id": key, "revision": 1, "sha256": report["export"]["sha256"]},
+    ]}))
+    with zipfile.ZipFile(batch) as bundle:
+        if bundle.namelist() != ["photo-01.jpg"] or bundle.read("photo-01.jpg") != copy.read_bytes():
+            raise RuntimeError("Batch ZIP differs from the individual download")
+    cleaned = json.loads(fetch("cleanup", {"analysis_id": key}))
+    if not cleaned.get("cleared") or any(p.is_file() for p in (out / "work").rglob("*")):
+        raise RuntimeError("Temporary upload or export remained after cleanup")
 
 
 def _audit_build_tree(out: Path) -> None:
-    """Fail closed when a portable bundle contains runtime or privacy debris."""
-
-    forbidden = _runtime_debris(out)
-    if forbidden:
-        raise RuntimeError(f"portable bundle contains runtime debris: {forbidden[:8]}")
-
-    missing = _missing_required(out)
-    if missing:
-        raise RuntimeError(f"portable bundle is missing required files: {missing}")
-
+    """Exercise a fresh extraction of our own build, never a user-supplied ZIP."""
+    if _runtime_debris(out) or _missing_required(out):
+        raise RuntimeError("Invalid portable tree")
     python = out / "runtime" / "python.exe"
-    environment = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    environment = {k: v for k, v in os.environ.items()
+                   if not k.startswith(("PYTHON", "PHOTOCHECK_", "VIRTUAL_ENV"))}
+    system = Path(os.environ["SystemRoot"]) / "System32"
+    environment["PATH"] = str(system)
     smoke = subprocess.run(
-        [str(python), "app/selfcheck.py"],
-        cwd=out,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=120,
-        env=environment,
+        [str(system / "cmd.exe"), "/d", "/c", "Check.bat", "--no-pause"],
+        cwd=out, capture_output=True, timeout=240, env=environment,
     )
-    output = (smoke.stdout or "") + (smoke.stderr or "")
-    if smoke.returncode != 0:
-        raise RuntimeError(f"bundled selfcheck failed:\n{output[-2000:]}")
-    if "_distutils_hack" in output or "ModuleNotFoundError" in output:
-        raise RuntimeError(f"bundled interpreter is incomplete:\n{output[-2000:]}")
+    if (smoke.returncode or b"[WARN]" in smoke.stdout or b"[FAIL]" in smoke.stdout
+            or b"[OK] Built-in checks passed" not in smoke.stdout
+            or b"ModuleNotFoundError" in smoke.stderr or b"_distutils_hack" in smoke.stderr):
+        for component in (b"ocr detector", b"face detector", b"qr detector", b"ExifTool",
+                          b"Sample", b"Metadata", b"Access denied", b"work/"):
+            if any(component in line and line.startswith((b"[FAIL]", b"[WARN]"))
+                   for line in smoke.stdout.splitlines()):
+                raise RuntimeError("Extracted Check.bat failed: " + component.decode("ascii"))
+        raise RuntimeError("Extracted Check.bat failed. Check DLLs, models and ExifTool.")
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     server = subprocess.Popen(
-        [str(python), "app/main.py", "--no-browser", "--port", str(port)],
-        cwd=out,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=environment,
-        creationflags=flags,
+        [str(python), "-I", "-B", "-X", "utf8", "app/main.py", "--no-browser", "--port", str(port)],
+        cwd=out, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=environment,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    healthy = False
     try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         for _ in range(240):
             if server.poll() is not None:
-                break
+                raise RuntimeError("Portable server stopped during startup")
             try:
-                with urllib.request.urlopen(
-                    f"http://127.0.0.1:{port}/api/health", timeout=0.5
-                ) as response:
-                    healthy = response.status == 200
-                    if healthy:
+                with opener.open(f"http://127.0.0.1:{port}/api/health", timeout=0.5) as response:
+                    if json.load(response).get("ok") is True:
                         break
-            except (OSError, urllib.error.URLError):
-                time.sleep(0.25)
+            except OSError:
+                pass
+            time.sleep(0.25)
+        else:
+            raise RuntimeError("Portable server did not become healthy")
+        _check_download(port, out, opener)
     finally:
         if server.poll() is None:
             server.terminate()
         try:
-            server_stdout, server_stderr = server.communicate(timeout=15)
+            server.wait(timeout=15)
         except subprocess.TimeoutExpired:
             server.kill()
-            server_stdout, server_stderr = server.communicate(timeout=15)
-    if not healthy:
-        raise RuntimeError(
-            "packaged app entry did not serve /api/health:\n"
-            + ((server_stdout or "") + (server_stderr or ""))[-2000:]
-        )
-
-    # Importing the app creates its normal work/ tree. A delivered bundle must
-    # start empty, so clean only after the smoke run has exercised the runtime.
-    _prune_build_tree(out)
-    debris_after_smoke = _runtime_debris(out)
-    if debris_after_smoke:
-        raise RuntimeError(
-            "selfcheck left runtime debris in the bundle: " + repr(debris_after_smoke[:8])
-        )
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+            server.wait(timeout=15)
 
 
 def _write_build_info(out: Path) -> None:
@@ -408,12 +420,17 @@ def _write_build_info(out: Path) -> None:
             text=True,
             check=True,
         ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        revision = "unknown"
+        dirty = bool(subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=normal"],
+            cwd=ROOT, capture_output=True, check=True,
+        ).stdout)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError("Git revision unavailable") from exc
     files = [path for path in out.rglob("*") if path.is_file()]
     payload = {
         "built_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "git_revision": revision,
+        "worktree_dirty": dirty,
         "file_count_before_build_info": len(files),
         "bytes_before_build_info": sum(path.stat().st_size for path in files),
         "contract_version": "photocheck/v4",
@@ -427,88 +444,93 @@ def _write_build_info(out: Path) -> None:
 
 def _write_zip(out: Path) -> tuple[Path, Path]:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    archive = DIST / f"PhotoCheck_App_win64_{stamp}.zip"
-    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    archive = out.parent / f"PhotoCheck_App_win64_{stamp}.zip"
+    with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for path in sorted(out.rglob("*")):
             if path.is_file():
                 zf.write(path, (Path("PhotoCheck_App") / path.relative_to(out)).as_posix())
-    digest = _sha256(archive)
+    digest = verify_package.sha256(archive)
     sidecar = archive.with_suffix(".zip.sha256")
     sidecar.write_text(f"{digest}  {archive.name}\n", encoding="ascii", newline="\n")
     return archive, sidecar
 
 
-def build(clean: bool = True) -> Path:
-    out = DIST / "PhotoCheck_App"
-    if out.exists() and clean:
-        # 不用 rmtree：工具链的删除守卫会拦下几 GB 的目录（报 trash-failed）。
-        # 改成重命名备份，既绕开守卫，又留一次回滚的机会。
-        backup = DIST / f"_old_PhotoCheck_App_{datetime.now():%Y%m%d-%H%M%S}"
-        out.rename(backup)
-        print(f"  旧构建已改名：{backup.name}（确认新包没问题后可手动删）")
-    print(f"构建到 {out}")
-    print("  0/6 检查应用测试与同步运行时快照 …")
-    tests = subprocess.run(
-        [sys.executable, "-m", "pytest", "app/tests", "-q"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=120,
-    )
-    if tests.returncode != 0:
-        raise RuntimeError("app tests failed before build:\n" + (tests.stdout + tests.stderr)[-2000:])
-    sync = subprocess.run(
-        [sys.executable, "scripts/sync_app_vendor.py"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=120,
-    )
-    if sync.returncode != 0:
-        raise RuntimeError("runtime snapshot sync failed:\n" + (sync.stdout + sync.stderr)[-2000:])
-    print("  1/6 复制解释器 …")
+def _preflight() -> None:
+    for args in (["scripts/sync_app_vendor.py", "--check"],
+                 ["-m", "pytest", "app/tests", "-q", "-p", "no:cacheprovider"]):
+        check = subprocess.run(
+            [sys.executable, "-B", *args], cwd=ROOT, capture_output=True, timeout=240,
+            env={k: v for k, v in os.environ.items() if k not in {"PYTEST_ADDOPTS", "PYTHONPATH"}},
+        )
+        if check.returncode:
+            raise RuntimeError("Build prerequisite failed: python " + " ".join(args))
+
+
+def _assemble(out: Path) -> None:
     copy_python(out / "runtime")
-    print("  2/6 复制依赖包 …")
-    kept, skipped = copy_site(out / "runtime" / "Lib" / "site-packages")
-    print(f"      保留 {kept} 项、跳过 {skipped} 项")
-    print("  3/6 复制应用与 ExifTool …")
-    shutil.copytree(ROOT / "app", out / "app",
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache", "tests"))
-    exiftool = ROOT / "tools" / "exiftool"
-    if exiftool.is_dir():
-        shutil.copytree(exiftool, out / "runtime" / "exiftool",
-                        ignore=shutil.ignore_patterns("*.txt"))
-    print("  4/6 清理测试、缓存与非运行时代码 …")
+    copy_site(out / "runtime" / "Lib" / "site-packages")
+    # A local upload or debug file beside the app must never enter a build.
+    tracked = subprocess.run(["git", "ls-files", "-z", "--", "app"], cwd=ROOT,
+                             capture_output=True, check=True).stdout
+    for relative in tracked.decode("utf-8").split("\0"):
+        if not relative or "tests" in Path(relative).parts:
+            continue
+        target = out / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / relative, target)
+    shutil.copytree(ROOT / "tools/exiftool", out / "runtime/exiftool",
+                    ignore=shutil.ignore_patterns("*.txt", "exiftool(-k).exe"))
     _prune_build_tree(out)
-    print("  5/6 写启动脚本与说明 …")
     write_launchers(out)
     write_docs(out)
     _write_build_info(out)
-    print("  6/6 审计便携目录并打 ZIP …")
-    _audit_build_tree(out)
-    archive, sidecar = _write_zip(out)
 
-    size = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
-    count = sum(1 for p in out.rglob("*") if p.is_file())
-    print(f"完成：{count} 个文件，{size / 1024 / 1024:.0f} MB")
-    print(f"ZIP：{archive} ({archive.stat().st_size / 1024 / 1024:.0f} MB)")
-    print(f"SHA256：{sidecar}")
-    return out
+
+def build(*, verify_only: bool = False) -> Path | None:
+    print("[1/4] Checking vendor and app tests...", flush=True)
+    _preflight()
+    DIST.mkdir(exist_ok=True)
+    # Publish the directory in one rename on the same volume. Existing builds,
+    # including their work/ contents, are never moved, overwritten or pruned.
+    with tempfile.TemporaryDirectory(dir=DIST, prefix=".build-") as stage:
+        payload = Path(stage) / "candidate"
+        out = payload / "PhotoCheck_App"
+        print("[2/4] Assembling portable runtime...", flush=True)
+        _assemble(out)
+        print("[3/4] Checking ZIP, checksum and build manifest...", flush=True)
+        archive, sidecar = _write_zip(out)
+        info = verify_package.verify(archive)
+        if info["worktree_dirty"]:
+            print("[WARN] Local changes present. Do not publish this build as the commit.")
+        print("[4/4] Running extracted Check.bat and local download...", flush=True)
+        extracted = Path(stage) / "解压 验收"
+        with zipfile.ZipFile(archive) as bundle:
+            bundle.extractall(extracted)
+        _audit_build_tree(extracted / out.name)
+        if verify_only:
+            return None
+        destination = DIST / archive.stem
+        if destination.exists():
+            raise FileExistsError("Build name already in use")
+        payload.rename(destination)
+        print("ZIP:", destination.name + "/" + archive.name)
+        print("SHA256:", sidecar.name)
+        return destination / out.name
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="构建便携版 PhotoCheck_App")
-    ap.add_argument("--keep", action="store_true", help="保留已有目录（增量覆盖）")
+    ap = argparse.ArgumentParser(description="Build a tested PhotoCheck portable package")
+    ap.add_argument("--verify-only", action="store_true", help="Test a temporary build and discard it")
     args = ap.parse_args(argv)
-    if not BASE_PYTHON.is_dir():
-        print(f"找不到基础解释器：{BASE_PYTHON}", file=sys.stderr)
+    try:
+        build(verify_only=args.verify_only)
+    except RuntimeError as exc:
+        print(f"[FAIL] {exc}", file=sys.stderr)
         return 1
-    build(clean=not args.keep)
-    print("\n下一步：cd dist\\PhotoCheck_App && 启动.bat")
+    except (OSError, ValueError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
+        print(f"[FAIL] {type(exc).__name__}. Check files, space, permissions and ZIP.", file=sys.stderr)
+        return 1
+    print("[OK] Portable package verified.")
     return 0
 
 

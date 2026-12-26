@@ -12,6 +12,7 @@ manual box only (the K-11 entry point). If W7 runs late this card can be cut to
 
 from __future__ import annotations
 
+import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,19 +60,56 @@ def available() -> bool:
     return mediapipe_available() or Path(DEFAULT_CONFIG.face.yunet_model_path).exists()
 
 
+def _portable_face_detector(mp: Any, cfg: FaceConfig, site: Path) -> Any:
+    """Keep the pinned Solutions graph and its model on Windows Unicode paths.
+
+    The native graph reader and TFLite loader both use narrow paths. Python
+    can read the graph bytes. The launchers start at the package root so the
+    model directory can be expressed relative to it without changing cwd.
+    """
+    from mediapipe.framework import calculator_pb2
+    from mediapipe.modules.face_detection import face_detection_pb2
+    from mediapipe.python import solution_base
+
+    relative_site = os.path.relpath(site)
+    variant = "full_range" if cfg.model_selection == 1 else "short_range"
+    path = site / "mediapipe/modules/face_detection" / f"face_detection_{variant}_cpu.binarypb"
+    graph = calculator_pb2.CalculatorGraphConfig.FromString(path.read_bytes())
+
+    class PortableFaceDetection(mp.solutions.face_detection.FaceDetection):
+        def __init__(self):
+            solution_base.SolutionBase.__init__(
+                self, graph_config=graph, outputs=["detections"],
+                graph_options=self.create_graph_options(
+                    face_detection_pb2.FaceDetectionOptions(),
+                    {"min_score_thresh": cfg.min_confidence},
+                ),
+            )
+
+        def _initialize_graph_interface(self, *args, **kwargs):
+            # MediaPipe 0.10.14 resets the resource dir immediately before
+            # this hook. Set it before CalculatorGraph opens the TFLite file.
+            solution_base.resource_util.set_resource_dir(relative_site)
+            return super()._initialize_graph_interface(*args, **kwargs)
+
+    return PortableFaceDetection()
+
+
 def _get_mediapipe(cfg: FaceConfig) -> Any:
     global _DETECTOR
     with _DETECTOR_LOCK:
         if _DETECTOR is None:
             import mediapipe as mp
 
-            _DETECTOR = (
-                mp.solutions.face_detection,
-                mp.solutions.face_detection.FaceDetection(
+            site = Path(mp.__file__).resolve().parents[1]
+            if os.name == "nt" and not str(site).isascii():
+                detector = _portable_face_detector(mp, cfg, site)
+            else:
+                detector = mp.solutions.face_detection.FaceDetection(
                     model_selection=cfg.model_selection,
                     min_detection_confidence=cfg.min_confidence,
-                ),
-            )
+                )
+            _DETECTOR = (mp.solutions.face_detection, detector)
         return _DETECTOR
 
 

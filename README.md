@@ -11,7 +11,7 @@ PhotoCheck 是一个面向校园场景的本地照片隐私检查原型。它在
 
 ## 主要能力
 
-- 支持 JPG、PNG、WebP、BMP，统一处理 EXIF 方向和像素坐标。
+- 支持静态 JPG、PNG、WebP、BMP。JPG 另存为 JPG，其余格式另存为 PNG，保留透明通道。
 - 检测手机号、身份证号、二维码、人脸及常见拍摄元数据。
 - 元数据整图清除，仅保留新生成的标准 sRGB ICC 配置。
 - 二维码和人脸区域强制使用不透明实心遮盖。
@@ -21,30 +21,31 @@ PhotoCheck 是一个面向校园场景的本地照片隐私检查原型。它在
   阻止 DNS rebinding 与普通跨站请求。
 - 全程离线运行；K-14 断网、DNS 失败、防火墙阻断和离线冒烟证据已归档。
 
-## 当前状态
+## 版本与下载
 
-- 主分支：`main`
-- 当前审计：**42 PASS / 0 PARTIAL / 0 FAIL / 0 SKIP**
-- 闸门：W4、W6、W8 均通过
-- 数据集：**43 张合成 dev 图**（38 张有真值）、23 张锁定图
-- 四组回归：**766 passed**
-- 隐私扫描：**542 个文件通过**
-- R-04：两位实名评审各完成 30 个对象，结论一致率 100%，Cohen's kappa 1.0
-- K-14：验收机物理断网、外连/DNS 失败、防火墙阻断和离线冒烟证据齐全
-- 环境：Python 3.11、ExifTool 13.61、Tesseract 5.5.3
+[Windows 便携包 v1.0-demo](https://github.com/YouLiA000/PhotoCheck/releases/tag/v1.0-demo)
+已于 2026-11-22 发布。该 ZIP 基于 `5be1264` 构建。上面的功能列表描述当前源码。
+静态 WebP、BMP 另存修复、多图复核、批量 ZIP 和新版自检都晚于这份发行包。
 
-当前仍是 `v1.0-demo` 发布准备阶段。发布前还需完成 R-05 候选包审核、
-独立空目录复现和 tag。产品演示录像按用户决定延期，不阻塞当前候选包。
+### 普通用户使用便携包
 
-## 普通用户：使用便携包
+1. 从发行页下载 ZIP，在下载目录打开 PowerShell，运行下面的命令。
+2. 将结果与下方 SHA-256 逐位比对。不一致时请停止并重新下载。
+3. 完整解压到可写的空目录。旧版建议使用短英文路径，例如 `D:\PhotoCheck`。
+4. 先运行 `Check.bat` 或 `自检.bat`，再双击 `Start.bat` 或 `启动.bat`。
+   浏览器会打开本机页面，端口以控制台显示为准。使用期间保持控制台开启。
 
-1. 取得 `PhotoCheck_App_win64_*.zip`。
-2. 完整解压到可写目录，不要直接在 ZIP 内运行。
-3. 双击 `Start.bat`，或中文名 `启动.bat`。
-4. 浏览器会打开 `http://127.0.0.1:7861/`。
+```powershell
+Get-FileHash .\PhotoCheck_App_win64_20261122-230252.zip -Algorithm SHA256
+```
 
-首次打不开时先运行 `Check.bat` / `自检.bat`。便携包自带 Python 和
-ExifTool，不需要另行安装，也不需要联网。
+```text
+aaa67fa991b8737ecdf4562f8db3b55a732e7619236845c9ac84d0ca07f58cc0
+```
+
+便携包自带 Python 和 ExifTool，使用时无需联网。旧版自检只演练一张示例。
+当前源码构建的自检会检查双二维码和拍摄信息示例，并核对实际副本和报告。
+遇到故障可查阅[复现与排错说明](docs/R05发布清单与复现说明_2026-11-22.md)。
 
 ## 源码开发
 
@@ -143,14 +144,19 @@ ExifTool 查找顺序统一为：
 - 锁定集 `dataset/lock/` 由字节哈希封存，只在批准的验收运行中使用。
 - Gradio 只属于 `ui/` 内部联调依赖，不进入成品运行依赖。
 
-## 测试
+## 日常检查
+
+在已装好开发依赖的 Python 3.11 环境运行。前端回归使用 Node.js 的内置测试器。
 
 ```powershell
-python -m pytest photocheck\tests photocheck\contract\tests -q
-python -m pytest photocheck\detectors\a_engine\tests photocheck\tests_integration -q
-python -m pytest contract\tests dataset\tools\tests ui\tests eval\tests tools\tests -q
-python -m pytest app\tests -q
+python tools\smoke.py
 ```
+
+默认分进程检查运行时快照、环境、四组 Python 回归、前端、开发集评测逻辑和
+应用自检。只排查运行环境时可加 `--quick`，此时只检查快照、环境和内置示例。
+仓库含 43 张合成 dev 图，其中 38 张有真值。两种方式都排除 23 张封存图。
+遇到 `[FAIL]` 可按提示单独重跑失败组。
+`skipped`、`deselected` 和 `[EXCLUDED]` 均不计入通过数。
 
 隐私扫描：
 
@@ -165,10 +171,13 @@ python scripts\sync_app_vendor.py
 python scripts\sync_app_vendor.py --check
 ```
 
-## 进度审计
+## 封存验收
+
+仅在已批准的 W8、W20 或提交前验收中运行下列命令。第一条包含封存测试、
+封条核验和 C 侧审计。第二条用于需要刷新完整审计记录的验收。
 
 ```powershell
-python -B audit\run.py
+python tools\smoke.py --approved-sealed
 python -B audit\run.py --json --md
 ```
 
@@ -189,20 +198,28 @@ powershell -ExecutionPolicy Bypass -File .\offline_evidence.ps1 `
 
 ## 构建便携包
 
+在 Windows 64 位 Git 工作树中使用团队 Python 3.11 环境。请先将 ExifTool 13.61
+及其依赖目录放在 `tools/exiftool/`。以下两种方式任选其一。
+
 ```powershell
-python tools\build_app.py
+python tools\build_app.py --verify-only  # 只验证，结束后清理本轮临时构建
+python tools\build_app.py                # 验收通过后保留副本、ZIP 与校验文件
 ```
 
-构建脚本会：
+构建会检查 vendor 一致性并运行应用测试。随后核对 ZIP、SHA-256、
+[功能规格卡 v1.4](docs/功能规格卡_v1.4.md) 和构建信息，再用含中文及空格的
+空目录复跑自检、本机上传、单图下载、报告、批量 ZIP 和清理。已有构建保持原位。
 
-- 先跑应用测试；
-- 同步 `app/vendor/photocheck`；
-- 复制 Python、依赖和 ExifTool；
-- 拒绝缓存、上传副本、运行产物和测试目录；
-- 检查功能规格卡是否存在；
-- 生成 ZIP 和外部 SHA-256 文件。
+产物位于 `dist/PhotoCheck_App_win64_<时间戳>/`。如 `BUILD_INFO.json`
+标记 `worktree_dirty: true`，请在干净工作树重新构建后再发布。
+另有只读校验工具，可在不解压、不运行包内代码的情况下检查指定 ZIP。
 
-发布包必须包含 [功能规格卡 v1.4](docs/功能规格卡_v1.4.md)。
+```powershell
+python tools\verify_package.py .\PhotoCheck_App_win64_20261122-230252.zip --sha256 aaa67fa991b8737ecdf4562f8db3b55a732e7619236845c9ac84d0ca07f58cc0
+```
+
+省略 `--sha256` 时会读取同目录、同名的 `.zip.sha256`。校验文件与包来自同一处时，
+仍须通过可信发布记录确认摘要。
 
 ## 目录
 

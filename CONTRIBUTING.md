@@ -17,10 +17,13 @@ from another collaborator.
 2. Run the relevant tests plus the full privacy scan:
 
    ```powershell
-   python -m pytest contract\tests dataset\tools\tests ui\tests eval\tests tools\tests app\tests -q
-   python -m pytest photocheck\tests photocheck\tests_integration -q
+   python tools\smoke.py
    python tools\privacy_scan.py
    ```
+
+   Use the team Python 3.11 environment and Node.js. Daily checks exclude
+   the sealed dataset. Reserve `--approved-sealed` for an approved W8, W20
+   or pre-submission run. Report skipped checks separately.
 
 3. Confirm the change does not add raw OCR text, QR payloads, full phone/ID
    numbers, raw EXIF values, name/address candidate exports, or authorised

@@ -1,21 +1,12 @@
 #!/usr/bin/env python3
-"""一条命令跑完全部验收（K-15「每周五冒烟」的落地）。
-
-为什么要有这个：验收要跑四套测试 + 环境自检 + 审计 + 评测自测，六条命令、三个不同的
-工作目录。靠人记，周五就会漏一条；漏的那条恰好是红的，就要拖到下周才发现。
-
-    python tools/smoke.py            # 全跑，一分钟内（审计里的子进程检查最慢）
-    python tools/smoke.py --quick    # 跳过评测自测（最慢的一步）
-
-退出码：0 = 全绿；1 = 有红的；2 = 脚本自身出错。
-"""
+"""Daily regression on development data. Only an approved run may open the seal."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
-import shutil
+import re
 import subprocess
 import sys
 import tempfile
@@ -28,9 +19,11 @@ PY = Path(_configured_python) if _configured_python else Path(sys.executable)
 
 
 def _env() -> dict:
-    """清掉 PYTHONPATH：工具注入的站点定制会拦 pip / 干扰子进程（见 AGENTS §6）。"""
+    """Isolate imports and ignore local pytest selection overrides."""
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    env["PYTHONIOENCODING"] = "utf-8"
+    env.pop("PYTEST_ADDOPTS", None)
+    env.update(PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1",
+               GRADIO_ANALYTICS_ENABLED="False", HF_HUB_OFFLINE="1")
     return env
 
 
@@ -54,9 +47,9 @@ def _audit_c_only() -> tuple[bool, str]:
     try:
         payload = json.loads(line)
     except json.JSONDecodeError:
-        return False, _tail(out)
+        return False, "No valid audit output"
     if code not in (0, 1):
-        return False, f"审计进程异常（退出码 {code}）：{_tail(out)}"
+        return False, f"Audit exit={code}"
 
     checks = payload.get("checks") or []
     mine = [c for c in checks if c.get("owner") == "C"]
@@ -75,72 +68,96 @@ def _audit_c_only() -> tuple[bool, str]:
     return True, f"C 侧 {len(passed)}/{len(mine)} PASS{suffix}（A/B 缺口不计入）"
 
 
-def _tail(text: str, lines: int = 3) -> str:
-    rows = [ln for ln in text.strip().splitlines() if ln.strip()]
-    return " / ".join(rows[-lines:])[:160]
+# Synthetic lock/seal fixtures still run every day.
+DEV_ONLY = [
+    "--ignore=dataset/tools/tests/test_lock_risk_policy_exception.py",
+    "--deselect=dataset/tools/tests/test_dataset_integrity.py::LockSet",
+    "--deselect=dataset/tools/tests/test_dataset_integrity.py::NearDuplicate",
+    "--deselect=dataset/tools/tests/test_s6_idcard_three_state.py::S6IdCardThreeState::test_lock_014",
+    "--deselect=dataset/tools/tests/test_s6_idcard_three_state.py::S6IdCardThreeState::test_csv_verdicts",
+    "--deselect=eval/tests/test_eval.py::RealDataset::test_lock_perfect",
+]
+
+
+def steps(tmp: Path, *, sealed: bool, quick: bool):
+    yield "vendor", [PY, "scripts/sync_app_vendor.py", "--check"]
+    yield "environment", [PY, "tools/check_env.py"]
+    if not quick:
+        pytest = [PY, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short"]
+        yield "core", [*pytest, "photocheck/tests", "photocheck/contract/tests"]
+        yield "detectors", [*pytest, "photocheck/detectors/a_engine/tests",
+                            "photocheck/tests_integration"]
+        yield "tools", [*pytest, "contract/tests", "dataset/tools/tests", "ui/tests",
+                        "eval/tests", "tools/tests", *([] if sealed else DEV_ONLY)]
+        yield "app", [*pytest, "app/tests"]
+        yield "web", ["node", "--test", "--test-reporter=tap", "app/tests/review.test.cjs"]
+        yield "dev-eval", [PY, "eval/eval.py", "--set", "dev", "--perfect",
+                           "--ci", "200", "--out", str(tmp)]
+    yield "samples", [PY, "-I", "-B", "-X", "utf8", "app/selfcheck.py"]
+    if sealed:
+        yield "seal", [PY, "dataset/tools/seal_lock.py", "verify"]
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="PhotoCheck 冒烟测试")
-    ap.add_argument("--quick", action="store_true",
-                    help="跳过进度审计（约 40s，最慢的一项）与评测自测；日常改代码用，交付前跑全量")
+    ap = argparse.ArgumentParser(description=__doc__)
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--quick", action="store_true", help="Only vendor, environment and samples")
+    mode.add_argument("--approved-sealed", action="store_true",
+                      help="Include lock tests, seal and C audit ONLY for approved acceptance")
     args = ap.parse_args(argv)
-
-    if not PY.exists():
-        print(f"找不到项目解释器：{PY}\n请设置 PHOTOCHECK_PYTHON 指向 Python 3.11")
+    if not PY.is_file():
+        print("[FAIL] Set PHOTOCHECK_PYTHON to the team Python 3.11 executable.")
         return 2
-
-    tmp = Path(tempfile.mkdtemp(prefix="photocheck-smoke-"))
-    steps: list[tuple[str, list[str]]] = [
-        ("环境自检", [PY, "tools/check_env.py"]),
-        ("契约层", [PY, "-m", "unittest", "discover", "-s", "contract/tests"]),
-        ("数据工具", [PY, "-m", "unittest", "discover", "-s", "dataset/tools/tests"]),
-        ("界面", [PY, "-m", "unittest", "discover", "-s", "ui/tests"]),
-        ("评测逻辑", [PY, "-m", "unittest", "discover", "-s", "eval/tests"]),
-        ("运维工具", [PY, "-m", "unittest", "discover", "-s", "tools/tests"]),
-        ("lock 封存", [PY, "dataset/tools/seal_lock.py", "verify"]),
-    ]
-    if not args.quick:
-        steps.append(("评测自测", [PY, "eval/eval.py", "--set", "dev", "--perfect",
-                                   "--ci", "200", "--out", str(tmp)]))
-
-    print(f"PhotoCheck 冒烟  {time.strftime('%Y-%m-%d %H:%M')}  根目录 {ROOT.name}/")
-    print("-" * 66)
-
-    failures = []
-    started = time.time()
-    for name, cmd in steps:
-        t0 = time.time()
-        code, out = _run(cmd)
-        dt = time.time() - t0
-        ok = code == 0
-        mark = "OK  " if ok else "FAIL"
-        print(f"  {mark} {name:<10} {dt:5.1f}s   {_tail(out) if not ok else ''}".rstrip())
-        if not ok:
-            failures.append((name, out))
-
+    if not args.approved_sealed:
+        print("[EXCLUDED] Sealed dataset tests, seal verification and C audit.")
     if args.quick:
-        print(f"  --   {'进度审计':<10}   跳过（--quick）")
-    else:
-        t0 = time.time()
-        ok, detail = _audit_c_only()
-        print(f"  {'OK  ' if ok else 'FAIL'} {'进度审计':<10} {time.time() - t0:5.1f}s   {detail}")
-        if not ok:
-            failures.append(("进度审计（C 归属）", detail))
+        print("[SKIP] Regression suites and dev evaluation (--quick).")
 
-    elapsed = time.time() - started
-    print("-" * 66)
-    if failures:
-        print(f"共 {len(failures)} 项未通过（{elapsed:.1f}s）：")
-        for name, out in failures:
-            print(f"\n【{name}】")
-            print("\n".join(out.strip().splitlines()[:12]))
-        shutil.rmtree(tmp, ignore_errors=True)   # 失败时也清，但先打印完再清
+    failed = []
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="photocheck-smoke-") as tmp:
+        for name, cmd in steps(Path(tmp), sealed=args.approved_sealed, quick=args.quick):
+            print(f"[RUN] {name}", flush=True)
+            try:
+                code, output = _run(cmd)
+            except OSError:
+                code, output = 2, ""
+            # Never replay child log text, paths, image contents or reports.
+            summary = ""
+            if "pytest" in cmd:
+                counts = re.findall(r"\b\d+ (?:passed|failed|deselected|skipped|xfailed|errors?)\b",
+                                    output)
+                summary = ", ".join(counts)
+                if not any(re.fullmatch(r"[1-9]\d* passed", item) for item in counts):
+                    code = code or 1
+            if name == "web":
+                results = re.findall(r"(?m)^# (pass|fail|skipped) (\d+)\s*$", output)
+                summary = ", ".join(f"{count} {label}" for label, count in results)
+                if int(dict(results).get("pass", 0)) == 0:
+                    code = code or 1
+            if name == "samples" and "[WARN]" in output:
+                print("[WARN] Check work directory permissions with app/selfcheck.py.")
+            if code:
+                failed.append(name)
+                command = "node" if name == "web" else "python"
+                print(f"[FAIL] {name} exit={code} {summary}. Run directly: "
+                      + command + " " + " ".join(str(arg) for arg in cmd[1:]
+                                                if str(arg) != tmp and arg != "--out"))
+            else:
+                print(f"[OK] {name} {summary}".rstrip())
+    if args.approved_sealed:
+        ok, detail = _audit_c_only()
+        print("[OK] C audit" if ok else "[FAIL] C audit")
+        if ok and "明确跳过" in detail:
+            print("[SKIP] Some C checks were skipped. See audit/run.py --json-stdout.")
+        if not ok:
+            failed.append("C audit")
+    if failed:
+        print("[FAIL] " + ", ".join(failed))
         return 1
-    print(f"全部通过：{len(steps) + 1} 项，{elapsed:.1f}s")
-    shutil.rmtree(tmp, ignore_errors=True)   # 每次冒烟留一个临时目录，攒半年就是垃圾
+    print(f"[OK] Selected checks finished in {time.monotonic() - started:.1f}s.")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
