@@ -14,19 +14,31 @@ from ..contract import BBox
 __all__ = ["to_bgr", "clamp_roi", "resize_long_side", "iou", "union", "crop"]
 
 
+def on_white(image: Any) -> Any:
+    """Render the default review background instead of dropping alpha."""
+    from PIL import Image
+
+    if not image.has_transparency_data:
+        return image.convert("RGB")
+    rgba = image if image.mode == "RGBA" else image.convert("RGBA")
+    rendered = Image.new("RGB", rgba.size, "white")
+    rendered.paste(rgba, mask=rgba.getchannel("A"))
+    return rendered
+
+
 def to_bgr(image: Any) -> Any:
     """Normalise PIL.Image / ndarray (RGB, BGR, grayscale, RGBA) to BGR uint8."""
     import numpy as np
     from PIL import Image
 
     if isinstance(image, Image.Image):
-        arr = np.array(image.convert("RGB"))
+        arr = np.array(on_white(image))
     else:
         arr = np.asarray(image)
         if arr.ndim == 2:
             arr = np.repeat(arr[:, :, None], 3, axis=2)
         elif arr.ndim == 3 and arr.shape[2] == 4:
-            arr = arr[:, :, :3]
+            arr = np.asarray(on_white(Image.fromarray(arr)))
         elif arr.ndim == 3 and arr.shape[2] == 3:
             pass
         else:

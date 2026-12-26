@@ -47,7 +47,7 @@ _IDCARD_RE = re.compile(r"(?<![0-9A-Za-z])\d{17}[\dXx](?![0-9A-Za-z])")
 def _public_error(exc: Exception) -> str:
     """Return a user-safe message without raw identifiers or tracebacks."""
 
-    from photocheck.core import MetadataScanError, UnsafeExportError, VerificationError
+    from photocheck.core import ExportError, MetadataScanError, UnsafeExportError, VerificationError
     from photocheck.core.metadata import ExifToolWarningError
 
     if isinstance(exc, UnsafeExportError):
@@ -60,6 +60,8 @@ def _public_error(exc: Exception) -> str:
         return "副本元数据核验未完成，已停止导出。请运行自检后重试。"
     if isinstance(exc, MetadataScanError) or isinstance(exc.__cause__, MetadataScanError):
         return "原图元数据检查未完成，请检查图片是否完整并运行自检，确认 ExifTool 可用。"
+    if isinstance(exc, (ExportError, VerificationError)):
+        return "副本生成或核验失败，已停止导出。请检查图片和遮盖范围后重新生成。"
     if isinstance(exc, OSError):
         return "文件已清除、过期或不可访问，请检查占用情况并重新生成"
     text = str(exc)

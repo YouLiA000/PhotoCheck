@@ -48,6 +48,7 @@ def process_and_export(
             output_dir,
             source_format=ingested.source_format,
             source_sha256=ingested.source_sha256,
+            has_solid_regions=any(region.method == "solid" for region in redacted.applied_regions),
             exiftool_path=exiftool_path,
         )
         try:

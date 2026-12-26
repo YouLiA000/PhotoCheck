@@ -14,7 +14,7 @@ from photocheck.contract import build_verification_report, validate_records
 from ._pixels import tiles
 from .ingest import IngestedImage
 from .metadata import MetadataScanError, metadata_residual_tags, read_metadata
-from .redaction import AppliedRegion, RedactedImage
+from .redaction import AppliedRegion, RedactedImage, expand_bbox
 
 
 class VerificationError(ValueError):
@@ -45,8 +45,10 @@ def verify_redacted_export(
         validate_records([descriptor, *detections, *decisions, dict(plan)])
     except Exception as exc:
         raise VerificationError(f"invalid workflow records: {exc}") from exc
-    if redacted.plan_revision != plan["revision"]:
+    if redacted.image_id != descriptor["image_id"] or redacted.plan_revision != plan["revision"]:
         raise VerificationError("redacted image revision does not match the plan")
+    if len(redacted.applied_regions) != len(plan["items"]):
+        raise VerificationError("missing applied regions")
 
     path = Path(output_path)
     try:
@@ -54,6 +56,24 @@ def verify_redacted_export(
             output.load()
             if output.size != ingested.image.size:
                 raise VerificationError("final output dimensions differ from the working image")
+            expected_format = "JPEG" if ingested.source_format == "JPEG" else "PNG"
+            if output.format != expected_format or output.mode != ingested.image.mode:
+                raise VerificationError("final output format or channels changed")
+            for item, region in zip(plan["items"], redacted.applied_regions, strict=True):
+                if (region.id != item["id"] or region.finding_id != item["finding_id"]
+                        or region.method != item["method"] or region.source_bbox != tuple(item["bbox"])
+                        or region.applied_bbox != expand_bbox(item["bbox"], output.size)):
+                    raise VerificationError("applied region does not match the plan")
+                if region.method == "solid":
+                    # Lossless files admit no holes, including at the padded edges.
+                    # JPEG needs exact coverage before compression and a tolerant
+                    # check on the actual file, independently of content probes.
+                    exact = output if output.format == "PNG" else redacted.image
+                    if not _opaque_black(exact, region.applied_bbox):
+                        raise VerificationError("incomplete solid redaction")
+                    if (output.format == "JPEG" and region.finding_id is not None
+                            and not _solid_interior(output, region.applied_bbox)):
+                        raise VerificationError("invalid solid JPEG redaction")
             try:
                 metadata = read_metadata(
                     path, exiftool_path=exiftool_path, expected_sha256=expected_sha256,
@@ -184,6 +204,13 @@ def _default_content_probe(
     from photocheck.detectors import probe_a_region
 
     return probe_a_region(image, bbox, kinds=kinds)
+
+
+def _opaque_black(image: Image.Image, bbox: tuple[int, int, int, int]) -> bool:
+    x, y, width, height = bbox
+    expected = ((0, 0),) * 3 + (((255, 255),) if image.mode == "RGBA" else ())
+    return all(image.crop(box).getextrema() == expected
+               for box in tiles((x, y, x + width, y + height)))
 
 
 def _percentile(counts: np.ndarray, q: float) -> float:

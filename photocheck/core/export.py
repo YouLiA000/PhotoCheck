@@ -2,20 +2,29 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
+import re
 import uuid
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageCms, ImageStat, PngImagePlugin
 
-from ._pixels import clean_copy, tiles
+from ._pixels import clean_copy, clear_hidden_colors, normalized_mode, tiles
 from .ingest import IngestedImage
 from .metadata import MetadataScanError, metadata_residual_tags, read_metadata
 
 SUPPORTED_OUTPUT_FORMATS = frozenset({"JPEG", "PNG"})
 _SRGB_ICC = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+_PNG_PROFILE = b"ICC Profile\x00\x00" + zlib.compress(_SRGB_ICC)
+_JPEG_HEADERS = {
+    0xE0: b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00",
+    0xE2: b"ICC_PROFILE\x00\x01\x01" + _SRGB_ICC,
+}
+_SCAN_MARKER = re.compile(rb"\xff[^\x00]")
 
 
 class ExportError(ValueError):
@@ -38,6 +47,7 @@ class SanitizedExport:
     output_sha256: str
     source_sha256: str | None
     pixel_mean_abs_diff: float
+    has_transparency: bool = False
 
 
 def sanitize_ingested(
@@ -63,6 +73,7 @@ def sanitize_image(
     *,
     source_format: str,
     source_sha256: str | None = None,
+    has_solid_regions: bool = False,
     exiftool_path: str | os.PathLike[str] | None = None,
 ) -> SanitizedExport:
     """Reconstruct pixels, export without copied metadata, then verify the file."""
@@ -80,20 +91,27 @@ def sanitize_image(
     working = _working_copy(image, output_format)
     output_path = None
     try:
-        encoded = _encode_sanitized_image(working, output_format)
+        has_transparency = clear_hidden_colors(working)
+        encoded = _encode_sanitized_image(working, output_format, has_solid_regions=has_solid_regions)
+        if output_format == "PNG":
+            _check_png(encoded)
+        else:
+            _check_jpeg(encoded)
+        sha256 = hashlib.sha256(encoded).hexdigest()
         output_path = _write_unique(output_dir, encoded, output_format)
         del encoded
-        sha256 = _sha256_file(output_path)
+        if _sha256_file(output_path) != sha256:
+            raise ExportError("written file differs from encoded image")
         pixel_mean_abs_diff = _verify_pixels(working, output_path, output_format)
         try:
             metadata = read_metadata(output_path, exiftool_path=exiftool_path, expected_sha256=sha256)
             residual_tags = metadata_residual_tags(metadata)
         except MetadataScanError:
-            # K-02's documented fallback: when ExifTool is unavailable, rebuild
-            # from a new canvas and inspect the encoded file with Pillow / the
-            # container's own structure. This checks metadata channels without
-            # sending the image anywhere.
-            residual_tags = _pillow_meta_residual_tags(output_path, output_format)
+            # K-02 permits the structural checks above as a fallback. K-09
+            # still requires its own successful ExifTool read before delivery.
+            if _sha256_file(output_path) != sha256:
+                raise ExportError("image changed during export verification") from None
+            residual_tags = ()
         if residual_tags:
             raise UnsafeExportError(residual_tags)
     except Exception:
@@ -109,6 +127,7 @@ def sanitize_image(
         output_sha256=sha256,
         source_sha256=source_sha256,
         pixel_mean_abs_diff=pixel_mean_abs_diff,
+        has_transparency=has_transparency,
     )
 
 
@@ -118,11 +137,18 @@ def _working_copy(image: Image.Image, output_format: str) -> Image.Image:
     except (OSError, ValueError) as exc:
         raise ExportError("image pixels are unavailable") from exc
 
-    mode = "RGBA" if output_format == "PNG" and image.mode == "RGBA" else "RGB"
-    return clean_copy(image, mode)
+    if output_format == "JPEG" and image.has_transparency_data:
+        # A direct caller may supply transparency even though JPEG has no alpha.
+        with image.convert("RGBA") as rgba:
+            background = Image.new("RGB", image.size, "white")
+            background.paste(rgba, mask=rgba.getchannel("A"))
+            return background
+    return clean_copy(image, normalized_mode(image))
 
 
-def _encode_sanitized_image(image: Image.Image, output_format: str) -> bytes:
+def _encode_sanitized_image(
+    image: Image.Image, output_format: str, *, has_solid_regions: bool = False,
+) -> bytes:
     buffer = io.BytesIO()
     try:
         if output_format == "JPEG":
@@ -130,6 +156,8 @@ def _encode_sanitized_image(image: Image.Image, output_format: str) -> bytes:
                 buffer,
                 format="JPEG",
                 quality=92,
+                # Chroma subsampling bleeds saturated colours into small black masks.
+                subsampling=0 if has_solid_regions else -1,
                 exif=b"",
                 icc_profile=_SRGB_ICC,
             )
@@ -178,13 +206,8 @@ def _write_unique(
 
 
 def _sha256_file(path: Path) -> str:
-    import hashlib
-
-    digest = hashlib.sha256()
     with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def _verify_pixels(
@@ -199,13 +222,15 @@ def _verify_pixels(
                 raise ExportError("sanitized image format does not match its extension")
             if decoded.size != expected.size:
                 raise ExportError("sanitized image dimensions changed")
+            if decoded.mode != expected.mode or getattr(decoded, "n_frames", 1) != 1:
+                raise ExportError("sanitized image channels or frame count changed")
+            if decoded.info.get("icc_profile") not in (None, _SRGB_ICC):
+                raise UnsafeExportError(("unexpected_profile",))
             # Combine counts, not tile means. Edge tiles may have fewer pixels.
             bands = len(expected.getbands())
             histogram = [0] * (256 * bands)
             for box in tiles((0, 0, *expected.size)):
                 actual = decoded.crop(box)
-                if actual.mode != expected.mode:
-                    actual = actual.convert(expected.mode)
                 difference = ImageChops.difference(expected.crop(box), actual)
                 for i, count in enumerate(difference.histogram()):
                     histogram[i] += count
@@ -219,102 +244,63 @@ def _verify_pixels(
         raise ExportError("sanitized image could not be reopened") from exc
 
 
-def _pillow_meta_residual_tags(path: Path, output_format: str) -> tuple[str, ...]:
-    """Conservative metadata-channel scan used only without ExifTool."""
-
-    try:
-        with Image.open(path) as image:
-            image.load()
-            info_keys = {str(key).lower() for key in image.info}
-    except (OSError, ValueError) as exc:
-        raise ExportError("sanitized image could not be reopened") from exc
-
-    residuals: set[str] = set()
-    for key in info_keys:
-        if key in {
-            "exif",
-            "xmp",
-            "comment",
-            "photoshop",
-            "iptc",
-            "adobe",
-            "author",
-            "description",
-            "title",
-        }:
-            residuals.add(f"Pillow:{key}")
-
-    payload = path.read_bytes()
-    if output_format == "PNG":
-        residuals.update(_png_metadata_chunks(payload))
-    else:
-        residuals.update(_jpeg_metadata_segments(payload))
-    return tuple(sorted(residuals))
-
-
-def _png_metadata_chunks(payload: bytes) -> set[str]:
-    residuals: set[str] = set()
+def _check_png(payload: bytes) -> None:
+    """Validate the limited chunk sequence produced by this RGB/RGBA encoder."""
+    if not payload.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ExportError("unexpected PNG format")
     offset = 8
+    previous = None
+    view = memoryview(payload)
     while offset + 12 <= len(payload):
-        try:
-            length = int.from_bytes(payload[offset : offset + 4], "big")
-        except ValueError:
-            break
-        if length < 0 or offset + 12 + length > len(payload):
-            residuals.add("PNG:invalid_chunk")
-            break
-        kind = payload[offset + 4 : offset + 8]
-        if kind in {b"eXIf", b"tEXt", b"zTXt", b"iTXt"}:
-            residuals.add(f"PNG:{kind.decode('ascii')}")
-        offset += 12 + length
+        length = int.from_bytes(payload[offset:offset + 4], "big")
+        kind = payload[offset + 4:offset + 8]
+        end = offset + 8 + length
+        if end + 4 > len(payload) or zlib.crc32(view[offset + 4:end]) != int.from_bytes(
+            payload[end:end + 4], "big"
+        ):
+            raise ExportError("invalid PNG chunk")
         if kind == b"IEND":
-            break
-    return residuals
+            if not length and previous == b"IDAT" and end + 4 == len(payload):
+                return
+            raise ExportError("unexpected PNG ending")
+        if kind not in {b"IHDR", b"iCCP", b"IDAT"}:
+            raise UnsafeExportError(("PNG:unexpected_chunk",))
+        if kind == b"iCCP" and view[offset + 8:end] != _PNG_PROFILE:
+            raise UnsafeExportError(("PNG:unexpected_profile",))
+        if not (
+            (kind == b"IHDR" and previous is None and length == 13)
+            or (kind == b"iCCP" and previous == b"IHDR")
+            or (kind == b"IDAT" and previous in {b"IHDR", b"iCCP", b"IDAT"})
+        ):
+            raise ExportError("unexpected PNG chunk order")
+        previous, offset = kind, end + 4
+    raise ExportError("missing PNG ending")
 
 
-def _jpeg_metadata_segments(payload: bytes) -> set[str]:
-    """Reject image metadata segments while allowing JFIF and sRGB ICC."""
-
-    residuals: set[str] = set()
+def _check_jpeg(payload: bytes) -> None:
+    """Only the application's single-scan JPEG encoder is accepted here."""
     if not payload.startswith(b"\xff\xd8"):
-        return {"JPEG:missing_soi"}
+        raise ExportError("unexpected JPEG format")
     offset = 2
-    while offset + 4 <= len(payload):
-        if payload[offset] != 0xFF:
-            residuals.add("JPEG:invalid_segment")
-            break
-        while offset < len(payload) and payload[offset] == 0xFF:
-            offset += 1
-        if offset >= len(payload):
-            break
-        marker = payload[offset]
-        offset += 1
-        if marker in {0xDA, 0xD9}:
-            break
-        if marker == 0x01 or 0xD0 <= marker <= 0xD8:
-            continue
-        if offset + 2 > len(payload):
-            residuals.add("JPEG:truncated_segment")
-            break
-        length = int.from_bytes(payload[offset : offset + 2], "big")
-        if length < 2 or offset + length > len(payload):
-            residuals.add("JPEG:invalid_segment")
-            break
-        body = payload[offset + 2 : offset + length]
-        if marker == 0xE1:
-            if body.startswith(b"Exif\x00\x00"):
-                residuals.add("APP1:Exif")
-            elif b"http://ns.adobe.com/xap" in body:
-                residuals.add("APP1:XMP")
-            else:
-                residuals.add("APP1:unknown")
-        elif marker == 0xE2 and not body.startswith(b"ICC_PROFILE\x00"):
-            residuals.add("APP2:unknown")
-        elif marker == 0xED:
-            residuals.add("APP13:Photoshop")
-        elif marker == 0xFE:
-            residuals.add("COM")
-        elif marker in range(0xE3, 0xF0):
-            residuals.add(f"APP{marker - 0xE0}")
-        offset += length
-    return residuals
+    seen = set()
+    while offset + 4 <= len(payload) and payload[offset] == 0xFF:
+        marker = payload[offset + 1]
+        length = int.from_bytes(payload[offset + 2:offset + 4], "big")
+        end = offset + 2 + length
+        if length < 2 or end > len(payload):
+            raise ExportError("invalid JPEG segment")
+        if marker == 0xDA:
+            # A literal FF in scan data is followed by 00. The first marker
+            # must terminate this scan and the entire file, even for two JPEGs.
+            stop = _SCAN_MARKER.search(payload, end)
+            if stop and stop.group() == b"\xff\xd9" and stop.end() == len(payload):
+                return
+            raise ExportError("unexpected JPEG ending")
+        if marker in _JPEG_HEADERS:
+            if marker in seen or payload[offset + 4:end] != _JPEG_HEADERS[marker]:
+                raise UnsafeExportError(("JPEG:unexpected_header",))
+            seen.add(marker)
+        elif marker not in {0xC0, 0xC4, 0xDB}:
+            raise UnsafeExportError(("JPEG:unexpected_segment",))
+        offset = end
+    raise ExportError("missing JPEG scan")

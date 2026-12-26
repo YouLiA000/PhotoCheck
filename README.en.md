@@ -27,10 +27,24 @@ postdate the downloadable demo. Use `setup.ps1` and `run_app.ps1` for developmen
 
 The app checks the same export for individual downloads, folder access and
 ZIP inclusion. A result marked `confirm` requires review of retained content,
-uncertain checks or unexpected findings. The review preview is a JPEG up to
-1600 pixels on its longest side. Saving returns the actual export. A blocked
+uncertain checks, transparency or unexpected findings. Review previews are
+limited to 1600 pixels on the longest side and use PNG for images with an
+alpha channel or JPEG otherwise. Saving returns the actual export. A blocked
 result offers diagnostic reports only. Regeneration invalidates earlier links.
 Changing or removing the image or either report invalidates the set.
+
+Automatic checks view transparent images on white. Turn on the dark background
+to look for light text, symbols and codes. This changes the display only.
+Add solid boxes over missed details. Fully transparent pixels lose their
+hidden colours. Partially transparent pixels keep their colours and can look
+different on other backgrounds. An export with any transparency needs
+confirmation, including when added to a ZIP.
+
+PNG solid masks are checked pixel by pixel through their padded edges.
+JPEGs with solid masks use 4:4:4 chroma sampling at quality 92 to reduce
+colour bleed and may be larger. The app checks coverage before compression
+and the interior after compression. Extra trailing data or a mismatch
+between the encoded bytes and the written file stops export.
 
 If a selected photo fails verification, the app withholds the entire ZIP
 and marks that row. Other approvals stay in place. Regenerating a copy

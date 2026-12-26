@@ -13,6 +13,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from photocheck.contract import ContractError, validate_record
 
+from ._pixels import clear_hidden_colors, normalized_mode
 from .metadata import (
     MetadataScanError,
     groups_are_system_metadata,
@@ -29,6 +30,42 @@ class ImageIngestError(ValueError):
     """Raised when an image cannot be safely normalized for processing."""
 
 
+def _png_color_key(image: Image.Image, data: bytes) -> Image.Image:
+    """Match tRNS at the source bit depth, before conversion to 8-bit channels."""
+    key = image.info.get("transparency")
+    depth = data[24]  # The IHDR bit depth follows width and height.
+    if key is None or image.mode == "P" or depth == 8:
+        return image
+    if depth < 8:
+        # Pillow expands grayscale samples but leaves the key unscaled.
+        image.info["transparency"] = key * 255 // ((1 << depth) - 1)
+        return image
+
+    import numpy as np
+
+    if image.mode == "I;16":
+        values = np.asarray(image)
+        result = Image.fromarray((values >> 8).astype("uint8")).convert("RGBA")
+        result.putalpha(Image.fromarray((values != key).astype("uint8") * 255))
+    else:
+        # Pillow already rounded RGB to eight bits. Two colours with the same
+        # high bytes can have different opacity. Read only this rare case again.
+        import cv2
+
+        try:
+            pixels = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
+        except cv2.error as exc:
+            raise ImageIngestError("could not read PNG transparency") from exc
+        if (pixels is None or pixels.dtype != np.uint16
+                or pixels.shape != (image.height, image.width, 4)):
+            raise ImageIngestError("could not read PNG transparency")
+        result = image.convert("RGB")
+        result.putalpha(Image.fromarray((pixels[:, :, 3] >> 8).astype("uint8")))
+    if "exif" in image.info:
+        result.info["exif"] = image.info["exif"]
+    return result
+
+
 @dataclass
 class IngestedImage:
     """Canonical image plus serializable metadata detections."""
@@ -40,6 +77,7 @@ class IngestedImage:
     source_sha256: str
     source_format: str
     _secret_store: SecretStore = field(repr=False)
+    has_transparency: bool = False
 
     def get_raw_metadata(self) -> dict[str, Any]:
         return self._secret_store.get(self.raw_metadata_ref)
@@ -64,7 +102,7 @@ def ingest_image(
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_pixels: int = DEFAULT_MAX_PIXELS,
 ) -> IngestedImage:
-    """Load and normalize a JPEG/PNG and detect sensitive metadata classes."""
+    """Load and normalize a static photo and detect sensitive metadata classes."""
 
     source = Path(path)
     try:
@@ -98,9 +136,14 @@ def ingest_image(
                 raise ImageIngestError("animated images are not supported")
             opened.load()
             # exif_transpose returns an independent image even for orientation 1.
-            working_image = ImageOps.exif_transpose(opened)
-            if working_image.mode not in {"RGB", "RGBA"}:
-                working_image = working_image.convert("RGB")
+            pixels = _png_color_key(opened, source_bytes) if image_format == "PNG" else opened
+            working_image = ImageOps.exif_transpose(pixels)
+            del pixels
+            mode = normalized_mode(working_image)
+            if working_image.mode != mode:
+                working_image = working_image.convert(mode)
+            # Erase invisible colours before blurring or mosaicking can mix them into visible pixels.
+            has_transparency = clear_hidden_colors(working_image)
         del source_bytes
     except ImageIngestError:
         raise
@@ -146,6 +189,7 @@ def ingest_image(
         source_sha256=source_sha256,
         source_format=image_format,
         _secret_store=store,
+        has_transparency=has_transparency,
     )
 
 

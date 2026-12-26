@@ -65,6 +65,8 @@ def decide(report: dict[str, Any], image_id: str, verification: dict) -> dict[st
             reasons.append("整图重扫有计划外发现")
         if report["warnings"]:
             reasons.append("部分检测能力受限")
+        if report.get("export", {}).get("has_transparency"):
+            reasons.append("副本含透明区域，请切换深浅底色核对")
     if reasons and state != "failed":
         state = "pending"
     if report["decisions"]["retain"]:
@@ -143,12 +145,13 @@ class Export:
             with Image.open(BytesIO(image)) as opened:
                 opened.thumbnail((1600, 1600))
                 preview = BytesIO()
-                # Composite transparent pixels before encoding the review preview.
+                # Keep alpha for the two review backgrounds. Rebuild the preview
+                # without copying the export's metadata or returning its bytes.
                 if opened.mode == "RGBA":
-                    background = Image.new("RGB", opened.size, "white")
-                    background.paste(opened, mask=opened.getchannel("A"))
+                    pixels = Image.new("RGBA", opened.size)
+                    pixels.paste(opened)
+                    pixels.save(preview, "PNG")
                 else:
-                    background = opened.convert("RGB")
-                background.save(preview, "JPEG", quality=90)
+                    opened.convert("RGB").save(preview, "JPEG", quality=90)
                 return preview.getvalue()
         return image

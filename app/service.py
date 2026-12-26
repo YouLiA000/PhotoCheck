@@ -459,6 +459,7 @@ def detect(source_id: str) -> dict[str, Any]:
     started = time.perf_counter()
     with ingest_image(path, exiftool_path=_EXIFTOOL) as ingested:
         descriptor = dict(ingested.descriptor)
+        has_transparency = getattr(ingested, "has_transparency", False)
         categories = metadata_review.categories(ingested)
         image_id = descriptor["image_id"]
         with _DETECTOR_LOCK:
@@ -492,6 +493,7 @@ def detect(source_id: str) -> dict[str, Any]:
         "meta_count": len([d for d in detections if d["kind"] == "meta"]),
         "source_metadata": metadata_review.describe(categories),
         "actionable_count": len(actionable),
+        "has_transparency": has_transparency,
         "timings_ms": analysis.timings,
         "total_ms": round(elapsed),
         "warnings": list(analysis.warnings),
@@ -719,8 +721,17 @@ def _find_uncovered_qr_like(
     except ImportError:
         return "skipped", []
     try:
-        # imdecode avoids Windows narrow-character paths.
-        image = cv2.imdecode(np.fromfile(output_path, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+        from PIL import Image
+
+        # OpenCV's grayscale decode drops alpha, missing codes drawn in opacity alone.
+        with Image.open(output_path) as opened:
+            if opened.has_transparency_data:
+                rgba = opened if opened.mode == "RGBA" else opened.convert("RGBA")
+                gray = Image.new("L", rgba.size, 255)
+                gray.paste(rgba.convert("L"), mask=rgba.getchannel("A"))
+                image = np.asarray(gray)
+            else:
+                image = cv2.imdecode(np.fromfile(output_path, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
         if image is None:
             return "failed", []
         detector = cv2.QRCodeDetector()
@@ -880,6 +891,7 @@ def _complete_export(analysis, plan, decisions, detections, result, output, star
             "sha256": result.export.output_sha256,
             "source_sha256": result.export.source_sha256,
             "source_format": result.export.source_format,
+            "has_transparency": getattr(result.export, "has_transparency", False),
             "pixel_mean_abs_diff": round(float(result.export.pixel_mean_abs_diff), 4),
         },
         "plan_items": len(plan.get("items", [])),

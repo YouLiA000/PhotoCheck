@@ -26,6 +26,7 @@ import zlib
 from pathlib import Path
 
 from ..contract import ImageDescriptor
+from ._imgutil import on_white
 
 __all__ = ["load_working_image", "describe", "sanitize_image_id"]
 
@@ -80,7 +81,7 @@ def _open_image(path: Path):
 
     with Image.open(path) as raw:
         oriented = ImageOps.exif_transpose(raw)
-        return oriented.convert("RGB")
+        return on_white(oriented)
 
 
 def load_working_image(path: str | Path, image_id: str | None = None):
