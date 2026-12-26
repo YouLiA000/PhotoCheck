@@ -12,6 +12,7 @@ function newReview() {
   return {
     method: 'solid',
     approved: false,
+    recovery: null,
     sourceId: null,
     title: '',
     width: 0,
@@ -47,8 +48,15 @@ async function api(path, options = {}) {
   const text = await res.text();
   let data;
   try { data = text ? JSON.parse(text) : {}; } catch { data = { error: text }; }
-  if (!res.ok) throw new Error(data.error || `请求失败（${res.status}）`);
+  if (!res.ok) throw requestError(data, res.status);
   return data;
+}
+
+function requestError(data, status) {
+  const error = new Error(data.error || `请求失败（${status}）`);
+  error.recovery = data.recovery;
+  error.itemIndex = data.item_index;
+  return error;
 }
 
 let toastTimer = null;
@@ -469,17 +477,18 @@ function revokeExport(previous) {
   }
 }
 
-function invalidateResult(message) {
-  if (!state.result) return;
-  revokeExport(state.result);
-  state.result = null;
-  state.approved = false;
-  for (const id of ['afterImg', 'cmpAfter']) $('#' + id).removeAttribute('src');
+function invalidateResult(message, item = state) {
+  if (!item.result) return;
+  revokeExport(item.result);
+  item.result = null;
+  item.approved = false;
+  if (item !== state) return;
+  for (const id of ['afterImg', 'cmpBefore', 'cmpAfter']) $('#' + id).removeAttribute('src');
   if (batch.length) renderBatch();
   $('#report').hidden = true;
   $('#tabs').hidden = true;
   setView('detect');
-  toast(message);
+  if (message) toast(message);
 }
 
 function bumpRevision(message) {
@@ -522,6 +531,7 @@ async function process() {
       return;
     }
     state.result = report;
+    state.recovery = null;
     if (batch.length) renderBatch();
     reviewNote();
     drawOverlay();
@@ -531,20 +541,20 @@ async function process() {
     else if (report.delivery.mode === 'confirm') toast('请先核对预览和复检提示');
     else toast('已生成脱敏副本，原图未被修改');
   } catch (err) {
+    if (batch.length && err.recovery === 'redetect' && analysisId === state.analysisId) {
+      markForRecovery(state, 'redetect');
+    }
     toast(err.message, true);
   } finally {
     busy(false);
-    $('#btnProcess').disabled = false;
+    $('#btnProcess').disabled = !state.detected;
   }
 }
 
 function presentOutput(rep) {
   const preview = canApprove(rep) && rep.output_url;
   $('#tabs').hidden = !preview;
-  if (preview) {
-    showAfter(rep);
-    showCompare(rep.output_url);
-  }
+  if (preview) showAfter(rep);
   setView(preview ? 'after' : 'detect');
 }
 
@@ -565,7 +575,7 @@ async function downloadFile(path, filename, payload) {
   const res = await fetch(path, payload ? {
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload),
   } : {});
-  if (!res.ok) throw new Error((await res.json()).error || '下载失败');
+  if (!res.ok) throw requestError(await res.json(), res.status);
   const url = URL.createObjectURL(await res.blob());
   const link = document.createElement('a');
   link.href = url;
@@ -717,6 +727,9 @@ function applyClip(percent) {
 
 function setView(view) {
   if (view !== 'detect' && !canApprove(state.result)) view = 'detect';
+  if (view === 'compare' && $('#cmpAfter').getAttribute('src') !== state.result.output_url) {
+    showCompare(state.result.output_url);
+  }
   state.view = view;
   updateManualTools();
   document.querySelectorAll('.tab[data-view]').forEach((t) => t.classList.toggle('active', t.dataset.view === view));
@@ -752,6 +765,14 @@ async function releaseCurrent() {
   return clearReviews([state.analysisId], true);
 }
 
+async function clearOne(analysis_id) {
+  const result = await api('/api/cleanup', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({analysis_id}),
+  });
+  return result.cleared || result.already_cleared;
+}
+
 // Once cleanup starts, some previews may no longer exist. Keep only failed
 // IDs in the retry action and never leave the page until every removal succeeds.
 async function clearReviews(ids, replacing = false) {
@@ -763,11 +784,7 @@ async function clearReviews(ids, replacing = false) {
   try {
     for (const analysis_id of ids) {
       try {
-        const result = await api('/api/cleanup', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({analysis_id}),
-        });
-        if (!result.cleared && !result.already_cleared) pending.push(analysis_id);
+        if (!await clearOne(analysis_id)) pending.push(analysis_id);
       } catch {
         pending.push(analysis_id);
       }

@@ -4,6 +4,21 @@
 // detector never races the export or sends unvisited files to the server.
 async function openReview(item) {
   if (state.working || !batch.includes(item)) return;
+  if (item.recovery === 'redetect') {
+    if (!confirm('检测记录已过期。重新检测这张图片会重置它的勾选和补框，是否继续？')) return;
+    busy(true, '正在清理旧记录…');
+    try {
+      if (!await clearOne(item.analysisId)) throw new Error('旧记录未清除，请关闭占用文件的程序再重试');
+    } catch (err) {
+      toast(err.message, true);
+      return;
+    } finally {
+      busy(false);
+    }
+    const fresh = {...newReview(), file: item.file, title: item.file.name};
+    batch[batch.indexOf(item)] = fresh;
+    item = fresh;
+  }
   state = item;
   resetView();
   renderBatch();
@@ -20,6 +35,8 @@ function canApprove(rep) {
 }
 
 function batchStatus(item) {
+  if (item.recovery === 'redetect') return '点击重新检测';
+  if (item.recovery === 'regenerate') return '需重新生成';
   if (item.error) return '失败，点击重试';
   if (item.approved) return '已选入 ZIP';
   if (item.result?.disposal_state === 'failed') return '未通过';
@@ -68,6 +85,23 @@ function approvedExports() {
   return batch.filter(item => item.approved && canApprove(item.result)).map(exportRequest);
 }
 
+function markForRecovery(item, action) {
+  item.recovery = action;
+  invalidateResult(null, item);
+  if (action === 'redetect') {
+    item.detected = false;
+    if (item === state) {
+      resetView();
+      $('#stageSub').textContent = '请在批次列表中点击这张图片，重新检测。';
+    }
+  } else if (item === state) {
+    drawOverlay();
+    reviewNote();
+    updateHint();
+  }
+  renderBatch();
+}
+
 async function downloadBatch() {
   const items = approvedExports();
   if (!items.length || state.working) return;
@@ -75,6 +109,13 @@ async function downloadBatch() {
   try {
     await downloadFile('/api/batch', 'PhotoCheck.zip', {items});
   } catch (err) {
+    // Match the submitted selection, not the position in the full batch.
+    const sent = Number.isInteger(err.itemIndex) && items[err.itemIndex];
+    if (sent && ['regenerate', 'redetect'].includes(err.recovery)) {
+      const item = batch.find(row => row.analysisId === sent.analysis_id &&
+        row.result?.export_id === sent.export_id);
+      if (item) markForRecovery(item, err.recovery);
+    }
     toast(err.message, true);
   } finally {
     busy(false);

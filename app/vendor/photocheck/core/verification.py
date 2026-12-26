@@ -11,6 +11,7 @@ from PIL import Image
 
 from photocheck.contract import build_verification_report, validate_records
 
+from ._pixels import tiles
 from .ingest import IngestedImage
 from .metadata import MetadataScanError, metadata_residual_tags, read_metadata
 from .redaction import AppliedRegion, RedactedImage
@@ -111,22 +112,7 @@ def _verify_region(
             "method": f"{region.method}_region_structural_only",
         }
 
-    crop = output.crop(_bbox_xyxy(region.applied_bbox)).convert("RGBA")
-    if crop.width <= 2 or crop.height <= 2:
-        uniform = False
-    else:
-        interior = crop.crop((1, 1, crop.width - 1, crop.height - 1))
-        pixels = np.asarray(interior, dtype=np.int16)
-        rgb = pixels[..., :3]
-        black_enough = bool(
-            float(rgb.mean()) <= 8
-            and float(np.percentile(rgb, 99)) <= 24
-        )
-        alpha_safe = bool(
-            pixels.shape[-1] == 3
-            or float(np.percentile(pixels[..., 3], 1)) >= 250
-        )
-        uniform = black_enough and alpha_safe
+    uniform = _solid_interior(output, region.applied_bbox)
     return {
         "region_id": region.id,
         "status": "not_applicable" if uniform else "failed",
@@ -200,6 +186,28 @@ def _default_content_probe(
     return probe_a_region(image, bbox, kinds=kinds)
 
 
-def _bbox_xyxy(bbox: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+def _percentile(counts: np.ndarray, q: float) -> float:
+    """Linear percentile of the original 8-bit samples without expanding them."""
+    cdf = counts.cumsum()
+    rank = (int(cdf[-1]) - 1) * q
+    lower = int(rank)
+    a, b = np.searchsorted(cdf, [lower, min(lower + 1, cdf[-1] - 1)], side="right")
+    return float(a + (b - a) * (rank - lower))
+
+
+def _solid_interior(output: Image.Image, bbox: tuple[int, int, int, int]) -> bool:
     x, y, width, height = bbox
-    return x, y, x + width, y + height
+    if width <= 2 or height <= 2:
+        return False
+    counts = np.zeros((4, 256), dtype=np.int64)
+    for box in tiles((x + 1, y + 1, x + width - 1, y + height - 1)):
+        tile = output.crop(box)
+        if tile.mode != "RGBA":
+            tile = tile.convert("RGBA")
+        counts += np.asarray(tile.histogram()).reshape(4, 256)
+    rgb = counts[:3].sum(axis=0)
+    return bool(
+        rgb @ np.arange(256) <= 8 * rgb.sum()
+        and _percentile(rgb, 0.99) <= 24
+        and _percentile(counts[3], 0.01) >= 250
+    )

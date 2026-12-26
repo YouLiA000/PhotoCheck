@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 STALE = "副本已过期或已清除，请重新生成"
 CHANGED = "副本或报告已变化，请重新生成"
@@ -73,11 +73,22 @@ def decide(report: dict[str, Any], image_id: str, verification: dict) -> dict[st
     return {"disposal_state": state, "delivery": {"mode": mode, "reasons": reasons}}
 
 
-def _read(path: Path, digest: str) -> bytes:
+def _read(path: Path, digest: str, *, collect: bool, sink: BinaryIO | None = None) -> bytes:
+    """Verify the exact bytes collected or copied. The sink must remain private until success."""
     if path.is_symlink() or not path.is_file():
         raise FileNotFoundError(STALE)
-    data = path.read_bytes()
-    if hashlib.sha256(data).hexdigest() != digest:
+    data = b""
+    if collect:
+        data = path.read_bytes()
+        actual = hashlib.sha256(data)
+    else:
+        actual = hashlib.sha256()
+        with path.open("rb") as source:
+            for block in iter(lambda: source.read(256 * 1024), b""):
+                actual.update(block)
+                if sink is not None:
+                    sink.write(block)
+    if actual.hexdigest() != digest:
         raise ValueError(CHANGED)
     return data
 
@@ -105,7 +116,7 @@ class Export:
             files["txt"], hashlib.sha256(files["txt"].read_bytes()).hexdigest(),
         )
 
-    def read(self, kind: str, request: dict) -> bytes:
+    def read(self, kind: str, request: dict, *, sink: BinaryIO | None = None) -> bytes:
         if kind in {"download", "reveal"}:
             if (type(request.get("revision")) is not int or request["revision"] != self.revision
                     or request.get("sha256") != self.sha256):
@@ -116,9 +127,12 @@ class Export:
             raise ValueError("本次结果无法交付，请查看报告并重新生成")
         # Check the exact bytes returned to the caller. Never reopen a path
         # after verification to serve a possibly different file.
-        image = _read(self.image, self.sha256)
-        evidence = _read(self.json_path, self.json_sha256)
-        text = _read(self.txt_path, self.txt_sha256)
+        evidence = _read(self.json_path, self.json_sha256, collect=kind == "json")
+        text = _read(self.txt_path, self.txt_sha256, collect=kind == "txt")
+        image = _read(
+            self.image, self.sha256,
+            collect=kind in {"preview", "download"} and sink is None, sink=sink,
+        )
         if kind == "json":
             return evidence
         if kind == "txt":

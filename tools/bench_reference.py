@@ -59,11 +59,10 @@ def _host_state() -> dict[str, Any]:
         pass
     power = "unknown"
     try:
-        status = ctypes.c_ulong()
+        # SYSTEM_POWER_STATUS has four bytes followed by two DWORDs.
+        status = (ctypes.c_ubyte * 12)()
         if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(status)):
-            # SYSTEM_POWER_STATUS is four bytes; the first is ACLineStatus.
-            raw = int(status.value).to_bytes(4, "little", signed=False)
-            power = {0: "battery", 1: "ac", 255: "unknown"}.get(raw[0], "unknown")
+            power = {0: "battery", 1: "ac", 255: "unknown"}.get(status[0], "unknown")
     except (AttributeError, OSError, ValueError):
         pass
     return {"cpu": cpu, "power": power, "platform": platform.platform(), "python": platform.python_version()}

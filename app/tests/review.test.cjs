@@ -134,7 +134,7 @@ test('cleanup stays on page and retries only outstanding records', async () => {
   assert.equal(redirects, 1);
 });
 
-function reviewContext() {
+function reviewContext({realDownload = false} = {}) {
   const elements = {};
   const calls = [];
   const context = vm.createContext({
@@ -155,7 +155,7 @@ function reviewContext() {
     };
     state;
   `, context);
-  context.downloadFile = async (route, name, body) => calls.push([route, body]);
+  if (!realDownload) context.downloadFile = async (route, name, body) => calls.push([route, body]);
   context.api = async (route, options) => calls.push([route, JSON.parse(options.body)]);
   return {context, item, calls, elements};
 }
@@ -271,4 +271,109 @@ test('evidence labels describe only the detector actually used', () => {
   assert.match(context.evidenceLabel({evidence:'ocr_rule', subtype:'phone'}), /手机号格式/);
   assert.match(context.evidenceLabel({evidence:'qr_payload', decodable:false}), /码区定位/);
   assert.equal(context.evidenceLabel({evidence:'unknown'}), '');
+});
+
+function batchContext() {
+  const env = reviewContext({realDownload: true});
+  env.rows = vm.runInContext(`
+    resetView = drawOverlay = reviewNote = updateHint = () => {};
+    batch = ['a','b','c'].map(id => ({
+      ...newReview(), file: {name:id}, analysisId:id, detected:true, approved:id !== 'a',
+      manual:[{bbox:[2,3,4,5]}],
+      result:{...state.result, analysis_id:id, export_id:'export-' + id},
+    }));
+    state = batch[1];
+    batch
+  `, env.context);
+  return env;
+}
+
+test('ZIP failure uses selected order, keeps manual work and leaves other approvals intact', async () => {
+  const {context, rows, calls} = batchContext();
+  context.fetch = async () => ({ok:false, json:async () => ({item_index:1, recovery:'regenerate'})});
+  await context.downloadBatch();
+  assert.equal(context.batchStatus(rows[2]), '需重新生成');
+  assert.equal(rows[2].result, null);
+  assert.equal(rows[2].manual.length, 1);
+  assert.equal(rows[0].result.export_id, 'export-a');
+  assert.deepEqual(calls, [['/api/revoke', {analysis_id:'c', export_id:'export-c'}]]);
+  assert.equal(context.approvedExports().length, 1);
+  assert.equal(context.approvedExports()[0].analysis_id, 'b');
+  assert.equal(rows[1].working, false);
+});
+
+test('current copy becomes unavailable after a failed verification', async () => {
+  const {context, rows, elements} = batchContext();
+  context.fetch = async () => ({ok:false, json:async () => ({item_index:0, recovery:'regenerate'})});
+  await context.downloadBatch();
+  assert.equal(rows[1].approved, false);
+  assert.equal(rows[1].detected, true);
+  assert.equal(elements['#report'].hidden, true);
+  assert.equal(elements['#tabs'].hidden, true);
+  assert.equal(context.approvedExports()[0].analysis_id, 'c');
+});
+
+test('retryable errors and late responses do not revoke newer approvals', async () => {
+  const {context, rows, calls} = batchContext();
+  context.fetch = async () => ({ok:false, json:async () => ({error:'busy'})});
+  await context.downloadBatch();
+  context.fetch = async () => {
+    rows[1].result = {...rows[1].result, export_id:'new'};
+    return {ok:false, json:async () => ({item_index:0, recovery:'redetect'})};
+  };
+  await context.downloadBatch();
+  assert.equal(context.approvedExports().length, 2);
+  assert.equal(rows[1].result.export_id, 'new');
+  assert.equal(calls.length, 0);
+});
+
+test('redetect only after explicit consent and confirmed cleanup, never reuse decisions', async () => {
+  const {context, rows} = batchContext();
+  const file = rows[1].file;
+  let uploads = 0;
+  context.detect = async f => { assert.equal(f, file); uploads++; };
+  context.fetch = async () => ({ok:false, json:async () => ({item_index:0, recovery:'redetect'})});
+  await context.downloadBatch();
+  assert.equal(context.batchStatus(rows[1]), '点击重新检测');
+  await context.openReview(rows[1]);
+  assert.equal(uploads, 0);
+  context.confirm = () => true;
+  context.api = async () => ({cleared:false});
+  await context.openReview(rows[1]);
+  assert.equal(uploads, 0);
+  assert.equal(rows[1].analysisId, 'b');
+  assert.equal(rows[1].manual.length, 1);
+  context.api = async () => ({already_cleared:true});
+  await context.openReview(rows[1]);
+  assert.equal(uploads, 1);
+  assert.equal(rows[1].manual.length, 0);
+  assert.equal(rows[1].analysisId, null);
+  assert.equal(rows[1].approved, false);
+  assert.equal(rows[2].approved, true);
+});
+
+test('comparison loads on demand and preserves the slider when opened again', () => {
+  let loads = 0;
+  const image = {getAttribute() { return this.src; }};
+  const context = vm.createContext({document: {
+    addEventListener() {}, querySelectorAll() {return [];},
+    querySelector(id) {return id === '#cmpAfter' ? image : {};},
+  }});
+  vm.runInContext(source, context);
+  vm.runInContext(readFileSync(join(__dirname, '../web/batch.js'), 'utf8'), context);
+  context.showCompare = url => { image.src = url; loads++; };
+  vm.runInContext(`
+    updateManualTools = showAfter = () => {};
+    state.result = {export_id:'x',delivery:{mode:'ready'},output_url:'/first'};
+    presentOutput(state.result)
+  `, context);
+  assert.equal(loads, 0);
+  context.setView('compare');
+  context.setView('after');
+  context.setView('compare');
+  assert.equal(loads, 1);
+  vm.runInContext("state.result.output_url = '/second'", context);
+  context.setView('compare');
+  assert.equal(loads, 2);
+  assert.equal(image.src, '/second');
 });

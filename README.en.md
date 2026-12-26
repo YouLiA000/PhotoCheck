@@ -32,6 +32,12 @@ uncertain checks or unexpected findings. The review preview is a JPEG up to
 result offers diagnostic reports only. Regeneration invalidates earlier links.
 Changing or removing the image or either report invalidates the set.
 
+If a selected photo fails verification, the app withholds the entire ZIP
+and marks that row. Other approvals stay in place. Regenerating a copy
+keeps the selection and manual boxes. When a detection record expires,
+the app asks before clearing that photo's record and resetting its edits.
+Review the new result before adding it back to the ZIP.
+
 The finding list shows metadata categories without values or custom tag names.
 The report compares detected source categories with a fresh ExifTool scan of
 the export. An empty result covers only the checks performed. Missing evidence

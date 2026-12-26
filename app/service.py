@@ -109,6 +109,20 @@ class Analysis:
     metadata_categories: tuple[str, ...] | None = None
 
 
+class ExpiredAnalysis(RuntimeError):
+    """The original file must be detected again before processing."""
+
+
+class BatchItemError(ValueError):
+    """Index refers to the submitted selection, never the user's filename."""
+
+    def __init__(self, index: int, recovery: str) -> None:
+        self.index = index
+        self.recovery = recovery
+        action = "重新检测" if recovery == "redetect" else "重新生成"
+        super().__init__(f"未生成 ZIP，所选第 {index + 1} 张需要{action}并再次确认")
+
+
 class Session:
     """本机多标签页共享的短期索引，不保存任何检测明文。"""
 
@@ -139,13 +153,17 @@ class Session:
             self.analyses.move_to_end(analysis.id)
             self.last_analysis_id = analysis.id
 
+    def _active(self, key: str) -> Analysis | None:
+        analysis = self.analyses.get(key)
+        if key in self.closing or not analysis or analysis.created_at <= time.time() - 86400:
+            return None
+        return analysis
+
     def get(self, source_id: str, analysis_id: str | None = None) -> Analysis:
         with self.lock:
-            key = analysis_id or self.last_analysis_id
-            analysis = None if key in self.closing else self.analyses.get(key or "")
-        if (analysis is None or analysis.source_id != source_id
-                or analysis.created_at <= time.time() - 86400):
-            raise RuntimeError("检测记录不存在或已过期，请重新检测")
+            analysis = self._active(analysis_id or self.last_analysis_id or "")
+        if analysis is None or analysis.source_id != source_id:
+            raise ExpiredAnalysis("检测记录不存在或已过期，请重新检测")
         return analysis
 
     def set_output(self, analysis_id: str, output: Path) -> None:
@@ -163,21 +181,37 @@ class Session:
 
     def _current(self, key: str) -> delivery.Export:
         result = self.published.get(key)
-        analysis = self.analyses.get(key)
-        if (not result or not analysis or analysis.created_at <= time.time() - 86400
+        if (not result or not self._active(key)
                 or self.latest_revisions.get(key) != result.revision):
             raise FileNotFoundError(delivery.STALE)
         return result
 
-    def read_export(self, request: dict, kind: str) -> tuple[Path, bytes]:
+    def _requested(self, request: dict) -> delivery.Export:
         key = request.get("analysis_id")
         if not isinstance(key, str) or not key:
             raise ValueError(delivery.STALE)
+        result = self._current(key)
+        if result.id != request.get("export_id"):
+            raise ValueError(delivery.STALE)
+        return result
+
+    def read_export(self, request: dict, kind: str) -> tuple[Path, bytes]:
         with self.lock:
-            result = self._current(key)
-            if result.id != request.get("export_id"):
-                raise ValueError(delivery.STALE)
+            result = self._requested(request)
             return result.image, result.read(kind, request)
+
+    def write_entry(self, item: dict, index: int, archive: zipfile.ZipFile) -> None:
+        with self.lock:
+            key = item["analysis_id"]
+            if not self._active(key):
+                raise BatchItemError(index, "redetect")
+            try:
+                result = self._requested(item)
+                name = f"photo-{index + 1:02d}{result.image.suffix}"
+                with archive.open(name, "w") as entry:
+                    result.read("download", item, sink=entry)
+            except (ValueError, FileNotFoundError) as exc:
+                raise BatchItemError(index, "regenerate") from exc
 
     def revoke(self, analysis_id: str, export_id: str) -> None:
         """A late edit must never revoke a newer result for the same photo."""
@@ -737,6 +771,8 @@ def process(
         raise ValueError("revision 必须是大于等于 1 的整数")
 
     analysis = SESSION.get(source_id, analysis_id)
+    if analysis.source_sha256 and not analysis.path.is_file():
+        raise ExpiredAnalysis("上传副本不存在，请重新检测")
     descriptor = copy.deepcopy(analysis.descriptor)
     detections = copy.deepcopy(list(analysis.detections))
     path = analysis.path
@@ -790,7 +826,7 @@ def process(
     try:
         with ingest_image(path, exiftool_path=_EXIFTOOL) as ingested:
             if analysis.source_sha256 and ingested.source_sha256 != analysis.source_sha256:
-                raise ValueError("上传副本已变化，请重新检测")
+                raise ExpiredAnalysis("上传副本已变化，请重新检测")
             plan = build_redaction_plan(
                 descriptor,
                 detections,
@@ -820,7 +856,9 @@ def process(
 
 def _complete_export(analysis, plan, decisions, detections, result, output, started):
     """Publish only after all probes and both report writes have succeeded."""
-    if hashlib.sha256(output.read_bytes()).hexdigest() != result.export.output_sha256:
+    with output.open("rb") as handle:
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    if digest != result.export.output_sha256:
         raise ValueError(delivery.CHANGED)
     qr_status, qr_boxes = _find_uncovered_qr_like(
         output, plan, detections=detections, decisions=decisions
@@ -985,16 +1023,23 @@ def write_batch_zip(items: list[dict[str, Any]], stream: BinaryIO) -> None:
     if not isinstance(items, list) or not 1 <= len(items) <= SESSION.max_analyses:
         raise ValueError("请选择本批次中已确认的副本")
     seen = set()
-    with zipfile.ZipFile(stream, "w") as archive:
-        for index, item in enumerate(items, 1):
-            if not isinstance(item, dict):
-                raise ValueError("无效的批次记录")
-            key = item.get("analysis_id")
-            if not isinstance(key, str) or not key or key in seen:
-                raise ValueError("检测记录为空或重复")
-            seen.add(key)
-            path, image = SESSION.read_export(item, "download")
-            archive.writestr(f"photo-{index:02d}{path.suffix}", image)
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("无效的批次记录")
+        key = item.get("analysis_id")
+        if not isinstance(key, str) or not key or key in seen:
+            raise ValueError("检测记录为空或重复")
+        seen.add(key)
+    start = stream.tell()
+    try:
+        with zipfile.ZipFile(stream, "w") as archive:
+            for index, item in enumerate(items):
+                SESSION.write_entry(item, index, archive)
+    except Exception:
+        # Never leave a usable partial archive, even if the last digest failed.
+        stream.seek(start)
+        stream.truncate()
+        raise
 
 
 def output_image(analysis_id: str | None = None) -> Path:
