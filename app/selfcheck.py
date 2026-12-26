@@ -1,158 +1,183 @@
-"""自检：换到一台新电脑上如果打不开，先跑这个。
-
-它做四件事，每件都能独立判断「是环境问题还是程序问题」：
-
-1. 解释器版本与位数——32 位解释器配 64 位 DLL 是经典翻车点
-2. 依赖能否导入——缺库会在这里就报出来，而不是等到点检测
-3. 三个检测器的状态——OCR / 二维码 / 人脸，谁不可用一目了然
-4. 真跑一张示例——端到端出结果才算通过
-"""
+"""Offline diagnostics for the portable runtime and its built-in samples."""
 
 from __future__ import annotations
 
-import platform
+import hashlib
+import json
+import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-OK, BAD, WARN = "[OK]  ", "[FAIL]", "[WARN]"
+ROOT = Path(__file__).resolve().parents[1]
+VENDOR = ROOT / "app" / "vendor"
 EXPECTED_EXIFTOOL = "13.61"
+# Positive controls for this package, never acceptance rules for user photos.
+SAMPLES = {
+    "demo-02": {"qr_wifi", "qr_vcard", "phone"},
+    "demo-03": {"gps", "datetime", "device", "software", "phone", "idcard"},
+}
 
 
-def line(tag: str, text: str) -> None:
-    print(f"{tag} {text}")
+class CheckFailure(RuntimeError):
+    """Only fixed, non-sensitive troubleshooting messages are shown."""
+
+
+def require(condition, message: str) -> None:
+    if not condition:
+        raise CheckFailure(message)
+
+
+def check_runtime(service) -> None:
+    if service.WORK.resolve() != (ROOT / "work").resolve():
+        print("[WARN] work/ is not writable. Using system temp. Extract to a writable folder.")
+    detectors = service.status()["detectors"]
+    for key in ("ocr", "qr", "face"):
+        require(detectors.get(key) == "ok", f"{key} detector unavailable. Check models and DLLs.")
+        print(f"[OK] {key} detector")
+    require(detectors.get("qr_backend") == "pyzbar",
+            "Barcode support degraded. Check pyzbar and MSVCR120.dll.")
+    tool = service.exiftool_path()
+    require(tool and tool.is_file(), "ExifTool missing. Restore the complete exiftool folder.")
+    try:
+        result = subprocess.run([str(tool), "-ver"], capture_output=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        raise CheckFailure("Cannot run ExifTool. Check permissions and extraction.") from None
+    require(result.returncode == 0 and result.stdout.strip() == EXPECTED_EXIFTOOL.encode(),
+            f"ExifTool failed or wrong version. Restore ExifTool {EXPECTED_EXIFTOOL}.")
+    print(f"[OK] ExifTool {EXPECTED_EXIFTOOL}")
+    require(SAMPLES.keys() <= {row["id"] for row in service.samples()},
+            "Missing built-in samples. Extract the entire ZIP.")
+
+
+def check_report(report, image_id, selected) -> None:
+    require(report["disposal_state"] == "passed" and report["plan_revision"] == 1
+            and report["exiftool"] is True and report["warnings"] == []
+            and report["residuals"] == [] and report["undecoded_qr"] == []
+            and report.get("qr_probe_status") == "completed",
+            "Sample verification incomplete or residual found.")
+    regions, checks = report["plan_regions"], report["checks"]
+    ids = {r["id"] for r in regions}
+    require(selected and len(ids) == len(regions) == len(selected) == report["plan_items"]
+            and {r["finding_id"] for r in regions} == set(selected)
+            and all(r["method"] == "solid" for r in regions)
+            and report["decisions"] == {"redact": len(selected), "retain": 0},
+            "Sample redaction plan incomplete.")
+    require(len(checks) == len(ids) and {c["region_id"] for c in checks} == ids
+            and all(c["status"] == "passed" for c in checks),
+            "Sample region checks missing or unsuccessful.")
+    scan = report["full_recheck"]
+    require(scan and scan["image_id"] == image_id and scan["warnings"] == []
+            and scan["retained_count"] == scan["unplanned_count"] == 0
+            and scan["detections"] == scan["unplanned"] == [],
+            "Sample full-image recheck incomplete or unexpected findings.")
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def check_metadata(output, tool):
+    from photocheck.core import clear_metadata_cache, metadata_residual_tags, read_metadata
+
+    clear_metadata_cache()
+    metadata = read_metadata(output, exiftool_path=tool)
+    require(not metadata_residual_tags(metadata), "Metadata remains in the sample export.")
+
+
+def check_sample(service, name: str) -> None:
+    from PIL import Image
+
+    source = f"sample:{name}"
+    original = service.resolve_source(source)
+    before = digest(original)
+    detected = service.detect(source)
+    key = detected["analysis_id"]
+    output = None
+    try:
+        items = detected["detections"]
+        require(not detected["warnings"] and SAMPLES[name] <= {d["subtype"] for d in items},
+                "Expected sample findings missing or detector warnings present.")
+        selected = [d["id"] for d in items if d["kind"] != "meta"]
+        report = service.process(source, selected, method="solid", analysis_id=key, revision=1)
+        output = service.output_image(key)
+        check_report(report, detected["image_id"], selected)
+        saved = json.loads(service.report_file("json", key).read_text(encoding="utf-8"))
+        fields = ("export", "plan_revision", "plan_regions", "plan_items", "decisions",
+                  "disposal_state", "checks", "residuals", "full_recheck", "warnings",
+                  "undecoded_qr", "exiftool")
+        require(not {"analysis_id", "output_path", "output_url", "reports"}.intersection(saved)
+                and all(saved[k] == report[k] for k in fields)
+                and saved.get("qr_probe_status") == report.get("qr_probe_status")
+                and saved["image"]["image_id"] == detected["image_id"]
+                and service.report_file("txt", key).read_text(encoding="utf-8").strip(),
+                "Sample reports missing, stale or inconsistent.")
+        export = saved["export"]
+        require(before == digest(original) == export["source_sha256"]
+                and before != digest(output) == export["sha256"]
+                and output.name == export["name"], "Sample file hash mismatch.")
+        with Image.open(output) as image:
+            image.load()
+            require(image.size == (detected["width"], detected["height"]),
+                    "Sample export dimensions changed.")
+        check_metadata(output, service.exiftool_path())
+    finally:
+        cleared = service.cleanup_analysis(key)
+        if output is not None:
+            require(cleared.get("cleared") and not output.parent.exists(),
+                    "Sample cleanup failed. Close files and retry.")
+    print(f"[OK] {name} detection, export, reports, recheck and cleanup")
+
+
+def run(service) -> None:
+    check_runtime(service)
+    # Keep diagnostics separate from live sessions, even after a partial write.
+    previous = service.OUTPUTS
+    try:
+        with tempfile.TemporaryDirectory(dir=previous, prefix="check-") as temporary:
+            service.OUTPUTS = Path(temporary)
+            for name in SAMPLES:
+                check_sample(service, name)
+            require(not any(service.OUTPUTS.iterdir()), "Sample cleanup incomplete.")
+    finally:
+        service.OUTPUTS = previous
 
 
 def main() -> int:
-    print("=" * 62)
-    print("  PhotoCheck 自检")
-    print("=" * 62)
-
-    line(OK, f"Python {platform.python_version()} ({platform.architecture()[0]})")
-    line(OK, f"系统 {platform.system()} {platform.release()}")
-    line(OK, f"程序目录 {ROOT}")
-
-    missing = []
-    for name, label in (("numpy", "数值库"), ("cv2", "OpenCV"), ("onnxruntime", "推理引擎"),
-                        ("rapidocr_onnxruntime", "OCR"), ("PIL", "图像读写"),
-                        ("pyzbar.pyzbar", "二维码/条码解码"),
-                        ("jsonschema", "契约校验"), ("piexif", "EXIF 写入")):
-        try:
-            __import__(name)
-            line(OK, f"{label}（{name}）可导入")
-        except Exception as exc:  # noqa: BLE001
-            missing.append(name)
-            line(BAD, f"{label}（{name}）导入失败：{exc}")
-
-    try:
-        from app import service
-    except Exception as exc:  # noqa: BLE001
-        line(BAD, f"应用模块导入失败：{type(exc).__name__}")
+    print("PhotoCheck offline self-check")
+    if sys.version_info[:2] != (3, 11) or struct.calcsize("P") != 8:
+        print("[FAIL] Python 3.11 64-bit required. Use the bundled runtime.")
         return 1
+    previous_path = sys.path[:]
+    sys.path[:0] = [str(VENDOR), str(ROOT)]
+    try:
+        from photocheck.network_guard import OfflineGuard, assert_network_blocked
 
-    status = service.status()
-    degraded = []
-    critical = []
-    for key, value in (status.get("detectors") or {}).items():
-        if key == "qr_backend":
-            if value == "pyzbar":
-                line(OK, "二维码后端 pyzbar")
-            else:
-                degraded.append("二维码后端已降级，一维条码不可用")
-                line(WARN, f"二维码后端 {value}：一维条码不可用，请检查 MSVCR120.dll")
-            continue
-        tag = OK if value == "ok" else (WARN if key == "face" else BAD)
-        line(tag, f"检测器 {key}：{value}")
-        if value != "ok" and key != "face":
-            critical.append(f"检测器 {key} 不可用：{value}")
-        elif value != "ok":
-            degraded.append(f"检测器 face 不可用：{value}")
+        with OfflineGuard():
+            assert_network_blocked()
+            for module in ("numpy", "cv2", "onnxruntime", "rapidocr_onnxruntime", "PIL",
+                           "pyzbar.pyzbar", "jsonschema", "piexif"):
+                try:
+                    __import__(module)
+                except Exception:
+                    raise CheckFailure(f"Cannot import {module}. Check dependencies and DLLs.") from None
+            from app import service
 
-    exiftool = service.exiftool_path()
-    if exiftool and Path(exiftool).is_file():
-        try:
-            version = subprocess.run([str(exiftool), "-ver"], capture_output=True, text=True,
-                                     timeout=15).stdout.strip()
-        except Exception:  # noqa: BLE001
-            line(BAD, "ExifTool 已找到但无法执行")
-            critical.append("ExifTool 调用失败，图片处理无法完成")
-        else:
-            if version == EXPECTED_EXIFTOOL:
-                line(OK, f"ExifTool {version}（{exiftool.parent.name}）")
-            else:
-                line(BAD, f"ExifTool {version}（期望 {EXPECTED_EXIFTOOL}）")
-                critical.append(f"ExifTool 版本不是团队固定的 {EXPECTED_EXIFTOOL}")
+            run(service)
+    except CheckFailure as exc:
+        print(f"[FAIL] {exc}")
+    except PermissionError:
+        print("[FAIL] Access denied. Close open files and use a writable folder.")
+    except Exception as exc:
+        print(f"[FAIL] Check runtime, samples and reports ({type(exc).__name__}).")
     else:
-        line(BAD, "未找到 ExifTool：这是图片处理的硬依赖")
-        critical.append("ExifTool 未就绪，检测、导出和元数据复核无法完成")
-
-    samples = service.samples()
-    line(OK if samples else BAD, f"内置示例 {len(samples)} 张")
-
-    if missing:
-        print("\n结论：缺少依赖，程序无法运行。")
-        return 1
-
-    if critical:
-        for issue in critical:
-            line(BAD, issue)
-        print("\n结论：关键检测器不可用，无法完成隐私体检。")
-        return 1
-
-    print("\n跑一张示例图做完整检测、脱敏导出与复检 …")
-    analysis_id = None
-    try:
-        source_id = f"sample:{samples[0]['id']}"
-        result = service.detect(source_id)
-        analysis_id = result["analysis_id"]
-        selected = [
-            detection["id"]
-            for detection in result["detections"]
-            if detection.get("kind") != "meta"
-        ]
-        processed = service.process(
-            source_id,
-            selected,
-            method="solid",
-            analysis_id=analysis_id,
-            revision=1,
-        )
-        output = service.output_image(analysis_id)
-        report_json = service.report_file("json", analysis_id)
-        if not output.is_file() or not report_json.is_file():
-            raise RuntimeError("导出图或复检报告未生成")
-        if processed.get("disposal_state") not in {
-            "not_applicable",
-            "pending",
-            "passed",
-            "failed",
-        }:
-            raise RuntimeError("复检报告缺少合法 disposal_state")
-        line(
-            OK,
-            f"端到端通过：检测 {len(result['detections'])} 项，"
-            f"处置 {processed.get('plan_items', 0)} 个区域，"
-            f"复检状态 {processed.get('disposal_state')}",
-        )
-    except Exception as exc:  # noqa: BLE001
-        line(BAD, f"端到端检测、导出或复检失败：{type(exc).__name__}")
-        return 1
+        print("[OK] Built-in checks passed. This does not certify other images.")
+        return 0
     finally:
-        if analysis_id:
-            service.cleanup_analysis(analysis_id)
-
-    if degraded:
-        for issue in degraded:
-            line(WARN, issue)
-        print("\n结论：程序可启动，但部分检测能力不完整，不能视为全绿。")
-        return 1
-
-    print("\n结论：一切正常，双击「启动.bat」即可使用。")
-    return 0
+        sys.path[:] = previous_path
+    return 1
 
 
 if __name__ == "__main__":

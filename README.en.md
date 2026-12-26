@@ -1,60 +1,46 @@
 # PhotoCheck
 
-PhotoCheck is a local photo-privacy inspection prototype for Chinese campus
-scenarios. It currently implements the B-side processing infrastructure:
+PhotoCheck checks photos locally for phone numbers, ID numbers, QR codes, faces
+and sensitive metadata. Review the findings and the exported copy before sharing.
+A passed result only covers the current plan and the available probes.
 
-- canonical JPEG/PNG/WebP/BMP ingestion with EXIF orientation normalization;
-- sensitive metadata detection through ExifTool;
-- metadata-free pixel reconstruction and safe exports;
-- solid, blur and mosaic region redaction;
-- structural verification and v4 verification reports;
-- strict PhotoCheck v4 data-contract validation;
-- validation of detector-side A runtime envelopes.
+## Download for Windows
 
-## Current status
-
-This directory is the clean repository created on 2026-11-20. It contains the
-integrated A/B/C implementation, the frozen dev/lock datasets, the A engine,
-evaluation and audit tooling, and the local browser application.
-The dataset contains 43 张合成 dev images (38 labelled), 23 sealed lock images,
-and local-only authorised real samples.
-
-The 2026-11-22 regression run is:
-
-- four documented groups: **102 / 240 / 381 / 35 passed**, **758 total**
-- environment preflight: all required dependencies OK
-- repository privacy scan: **561 files passed**
-
-The previous K-07 sample gap was closed locally on 2026-11-20: **22 strict
-single-face authorised samples** are prepared and all 22 have metadata removed.
-The two multi-person photos remain quarantined and are not counted.
-
-K-14 network/firewall evidence is archived under `docs/evidence/`. R-04 now has
-two independent named reviewers with 30/30 agreement. A passed state is never
-interpreted as an absolute safety claim.
-
-Run the local application with:
+[Get v1.0-demo](https://github.com/YouLiA000/PhotoCheck/releases/tag/v1.0-demo),
+published on 2026-11-22. The ZIP was built from `5be1264`. The tag points to
+`e5dc5d0` after documentation and audit updates. Compare the file hash with the
+[R-05 release record](docs/R05发布记录_2026-11-22.md) before opening the ZIP.
 
 ```powershell
-python app\main.py
+Get-FileHash .\PhotoCheck_App_win64_20261122-230252.zip -Algorithm SHA256
 ```
 
-The supported source-development entry points are `setup.ps1` followed by
-`run_app.ps1`. `run.bat` is a legacy compatibility entry point; normal users
-should use the portable package.
+Extract the entire archive into an empty writable folder. Use a short ASCII path
+for this older release. Run `Check.bat` and then `Start.bat`. Keep the console
+open while using the local web app. No Python installation is required.
 
-Build the portable Windows directory and ZIP:
+## Current source
+
+The source adds static WebP and BMP export to PNG, multi-image review, manual
+box editing, ZIP downloads and a stricter offline self-check. These changes
+postdate the downloadable demo. Use `setup.ps1` and `run_app.ps1` for development.
 
 ```powershell
+python tools\build_app.py --verify-only
 python tools\build_app.py
 ```
 
-The build refuses `work/`, bytecode caches, missing contract documents, a broken
-bundled interpreter, or an app entry that cannot serve `/api/health`.
+The first command discards the temporary build. The second keeps verified
+artifacts under `dist/PhotoCheck_App_win64_<timestamp>/`. Both check the
+vendor snapshot and run the application tests. They validate the ZIP, then
+exercise Check.bat, local upload, report downloads, the batch ZIP and cleanup
+from a fresh extraction under a Windows path containing Chinese characters.
+Use a clean Git checkout and place the complete ExifTool bundle under
+`tools/exiftool/` for a release build.
 
-See [the integration record](docs/A交付整合与下一步_2026-11-02.md) for the
-historical delivery audit and [the forward plan](docs/后续推进计划_2026-11-06.md)
-for current work.
+`python tools/verify_package.py <archive.zip>` checks the adjacent
+`.zip.sha256`, file list and build metadata without running the program.
+Use `--sha256 <trusted-digest>` to compare against a published digest.
 
 ## Environment
 
@@ -93,24 +79,25 @@ powershell -ExecutionPolicy Bypass -File scripts/bootstrap_env.ps1 `
 The bootstrap normalizes OpenCV to `opencv-contrib-python==4.10.0.84` after
 dependency resolution and then runs the environment preflight.
 
-ExifTool is an external program. Set `PHOTOCHECK_EXIFTOOL` to its executable.
-Portable builds place it at `runtime/exiftool/exiftool.exe`, and the launcher
-sets the same environment variable automatically. The development fallback is:
-
-```text
-D:\Program Files\PhotoCheck\ExifTool-13.61\exiftool.exe
-```
+For development, put the executable and its support directory in
+`tools/exiftool/` or set `PHOTOCHECK_EXIFTOOL`. Portable packages include
+`runtime/exiftool/exiftool.exe`.
 
 ## Tests
 
-Run from the repository root:
+From the repository root with Python 3.11, the development dependencies and
+Node.js installed, run the daily suite.
 
 ```powershell
-python -m pytest photocheck\tests photocheck\contract\tests -q
-python -m pytest photocheck\detectors\a_engine\tests photocheck\tests_integration -q
-python -m pytest contract\tests dataset\tools\tests ui\tests eval\tests tools\tests -q
-python -m pytest app\tests -q
+python tools\smoke.py
 ```
+
+The Python suites, JavaScript tests, dev evaluation and app checks run in
+separate processes. Use `--quick` for vendor, environment and sample checks only.
+There are 43 synthetic dev images, including 38 labelled examples.
+Daily runs exclude all 23 sealed images. Skipped and deselected tests do not
+count as passes. Reserve `--approved-sealed` and the full audit for approved
+W8, W20 or pre-submission runs.
 
 Audit a newly delivered A package:
 
@@ -124,8 +111,8 @@ Run the integrated A smoke test:
 python photocheck/scripts/smoke_a_engine.py photocheck/detectors/a_engine/express_001.png
 ```
 
-Build a clean release archive. The script excludes `.git`, caches and local
-outputs, and fails unless `docs/功能规格卡_v1.4.md` is present:
+For a separate source archive, run the following script. It excludes `.git`,
+caches and local outputs, and requires `docs/功能规格卡_v1.4.md`.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/build_release.ps1

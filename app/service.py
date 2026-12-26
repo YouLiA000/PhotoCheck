@@ -49,10 +49,12 @@ def _work_root() -> Path:
     candidates = [APP_ROOT.parent / "work", Path(tempfile.gettempdir()) / "photocheck-work"]
     for path in candidates:
         try:
-            path.mkdir(parents=True, exist_ok=True)
-            probe = path / ".write-probe"
-            probe.write_text("ok", encoding="utf-8")
-            probe.unlink()
+            # Probe the actual destinations. A fixed probe name can overwrite
+            # an existing file or collide with another instance's self-check.
+            for directory in (path / "uploads", path / "outputs"):
+                directory.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=directory, prefix=".probe-") as probe:
+                    probe.write(b"ok")
             return path
         except OSError:
             continue

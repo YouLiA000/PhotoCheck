@@ -1,6 +1,6 @@
 # PhotoCheck 验收包使用说明
 
-> 版本：2026-11-21（新仓库 + 兼容性/脱敏/评测加固）
+> 2026-12-25 更新日常验收入口。旧包的历史结果见 R-05 发布记录。
 > 用途：开发和验收人员的源码环境与 K-14 取证。普通用户应使用
 > `PhotoCheck_App_win64_*.zip`，完整解压后双击 `Start.bat`，不需要 Python。
 
@@ -37,15 +37,14 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 
 ---
 
-## 第二步：自测（需要联网，装完立刻做）
+## 第二步：日常回归（依赖就绪后可离线运行）
 
 ```powershell
-.venv\Scripts\python.exe -m pytest contract\tests dataset\tools\tests ui\tests eval\tests tools\tests photocheck\contract\tests app\tests -q
-.venv\Scripts\python.exe -m pytest photocheck\tests photocheck\tests_integration -q
-.venv\Scripts\python.exe -m pytest photocheck\detectors\a_engine\tests -q
+.venv\Scripts\python.exe tools\smoke.py
 ```
 
-期望：按仓库当前 `AGENTS.md` 四组命令运行，合计 **766 passed**。
+前端测试需要 Node.js。按各组实际输出记录通过数和跳过数，封存测试与完整审计
+仅限获批的验收。加 `--quick` 只运行快照、环境和应用示例检查。
 `test_real_photos_local_only` 在非 Git 工作树会显式 skip，不能把该 skip
 记成真实照片红线已执行。
 

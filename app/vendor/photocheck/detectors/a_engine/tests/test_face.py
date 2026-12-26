@@ -74,3 +74,28 @@ def test_available_is_false_when_both_backends_are_missing(monkeypatch, tmp_path
     )
     monkeypatch.setattr(face_mod, "DEFAULT_CONFIG", patched)
     assert face_mod.available() is False
+
+
+@pytest.mark.parametrize("selection", [0, 1])
+def test_portable_graph_runs_from_unicode_directory(monkeypatch, selection):
+    import shutil
+    import tempfile
+
+    mp = pytest.importorskip("mediapipe")
+    import numpy as np
+    from mediapipe.python import solution_base
+
+    assets = "mediapipe/modules/face_detection"
+    original = Path(mp.__file__).resolve().parents[1]
+    with tempfile.TemporaryDirectory(prefix="解压 ") as root, monkeypatch.context() as scope:
+        site = Path(root) / "runtime/Lib/site-packages"
+        shutil.copytree(original / assets, site / assets, ignore=shutil.ignore_patterns("__pycache__"))
+        scope.chdir(root)
+        try:
+            cfg = FaceConfig(model_selection=selection)
+            with face_mod._portable_face_detector(mp, cfg, site) as detector:
+                result = detector.process(np.zeros((240, 320, 3), dtype=np.uint8))
+                assert not result.detections
+            assert Path.cwd() == Path(root)
+        finally:
+            solution_base.resource_util.set_resource_dir(str(original))
