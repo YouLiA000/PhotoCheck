@@ -29,7 +29,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, BinaryIO, Iterable, Mapping
 
-from . import delivery
+from . import delivery, metadata_review
 
 APP_ROOT = Path(__file__).resolve().parent
 VENDOR = APP_ROOT / "vendor"
@@ -106,6 +106,7 @@ class Analysis:
     warnings: tuple[str, ...]
     created_at: float = field(default_factory=time.time)
     source_sha256: str | None = None
+    metadata_categories: tuple[str, ...] | None = None
 
 
 class Session:
@@ -396,6 +397,7 @@ def _public_detection(item: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": item["id"],
         "kind": item["kind"],
+        "evidence": item.get("evidence"),
         "subtype": item["subtype"],
         "risk": item.get("risk"),
         "bbox": item.get("bbox"),
@@ -423,6 +425,7 @@ def detect(source_id: str) -> dict[str, Any]:
     started = time.perf_counter()
     with ingest_image(path, exiftool_path=_EXIFTOOL) as ingested:
         descriptor = dict(ingested.descriptor)
+        categories = metadata_review.categories(ingested)
         image_id = descriptor["image_id"]
         with _DETECTOR_LOCK:
             envelope = analyze_a(ingested.image, image_id)
@@ -438,6 +441,7 @@ def detect(source_id: str) -> dict[str, Any]:
         timings=dict(envelope.timings_ms),
         warnings=tuple(envelope.warnings),
         source_sha256=getattr(ingested, "source_sha256", None),
+        metadata_categories=categories,
     )
     SESSION.add(analysis)
     SESSION.warm = True
@@ -452,6 +456,7 @@ def detect(source_id: str) -> dict[str, Any]:
         "image_url": f"/api/source-image?source={source_id}&analysis={analysis.id}",
         "detections": [_public_detection(d) for d in detections],
         "meta_count": len([d for d in detections if d["kind"] == "meta"]),
+        "source_metadata": metadata_review.describe(categories),
         "actionable_count": len(actionable),
         "timings_ms": analysis.timings,
         "total_ms": round(elapsed),
@@ -821,8 +826,11 @@ def _complete_export(analysis, plan, decisions, detections, result, output, star
         output, plan, detections=detections, decisions=decisions
     )
     verification = result.verification or {}
+    verified = (_EXIFTOOL is not None
+                and getattr(result, "metadata_verified_sha256", None) == result.export.output_sha256)
     report = {
         "analysis_id": analysis.id,
+        "metadata": metadata_review.comparison(analysis.metadata_categories, verified),
         "region_state": verification.get("disposal_state"),
         "checks": verification.get("checks", []),
         "residuals": verification.get("residuals", []),
@@ -883,7 +891,7 @@ def _write_reports(out_dir: Path, report: dict[str, Any], descriptor: dict[str, 
         "disposal_state", "checks", "residuals", "full_recheck", "export",
         "plan_items", "plan_regions", "decisions", "manual_regions", "plan_revision",
         "elapsed_ms", "warnings", "qr_probe_status", "undecoded_qr", "exiftool",
-        "region_state", "delivery",
+        "region_state", "delivery", "metadata",
     )
     payload = {key: report[key] for key in fields if key in report}
     payload["image"] = {
@@ -917,6 +925,8 @@ def _write_reports(out_dir: Path, report: dict[str, Any], descriptor: dict[str, 
         f"  区域 {payload['plan_items']} 个"
         f"（擦 {payload['decisions']['redact']} 项 / 留 {payload['decisions']['retain']} 项）",
         f"  手动补框 {payload['manual_regions']} 个",
+        "",
+        *metadata_review.text_lines(payload.get("metadata", {})),
         "",
         "逐区域复检",
         "-" * 40,

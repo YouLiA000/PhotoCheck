@@ -125,7 +125,7 @@ def ingest_image(
         ) from exc
 
     try:
-        exif = read_metadata(resolved, exiftool_path=exiftool_path)
+        exif = read_metadata(resolved, exiftool_path=exiftool_path, expected_sha256=source_sha256)
         detections = tuple(_metadata_detections(record_image_id, exif))
         for detection in detections:
             validate_record(detection)

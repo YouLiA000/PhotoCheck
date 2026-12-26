@@ -106,10 +106,15 @@ def check_sample(service, name: str) -> None:
         report = service.process(source, selected, method="solid", analysis_id=key, revision=1)
         output = service.output_image(key)
         check_report(report, detected["image_id"], selected)
+        before_tags = detected.get("source_metadata")
+        expected = {"gps", "datetime", "device", "software"} if name == "demo-03" else set()
+        require(isinstance(before_tags, list) and {r["id"] for r in before_tags} == expected
+                and report.get("metadata") == {"source": before_tags, "status": "verified", "output": []},
+                "Sample metadata comparison missing or inconsistent.")
         saved = json.loads(service.report_file("json", key).read_text(encoding="utf-8"))
         fields = ("export", "plan_revision", "plan_regions", "plan_items", "decisions",
                   "disposal_state", "checks", "residuals", "full_recheck", "warnings",
-                  "undecoded_qr", "exiftool", "region_state", "delivery")
+                  "undecoded_qr", "exiftool", "region_state", "delivery", "metadata")
         require(not {"analysis_id", "output_path", "output_url", "reports", "export_id"}.intersection(saved)
                 and all(saved[k] == report[k] for k in fields)
                 and saved.get("qr_probe_status") == report.get("qr_probe_status")

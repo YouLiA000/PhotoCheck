@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -15,7 +16,7 @@ from typing import Any, Mapping
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _METADATA_CACHE_LIMIT = 16
-_METADATA_CACHE: OrderedDict[tuple[str, int, int, str], dict[str, Any]] = OrderedDict()
+_METADATA_CACHE: OrderedDict[tuple[str, str, str], dict[str, Any]] = OrderedDict()
 _METADATA_CACHE_LOCK = threading.Lock()
 
 _ALLOWED_PNG_TECHNICAL_TAGS = {
@@ -99,26 +100,29 @@ def resolve_exiftool(explicit_path: str | os.PathLike[str] | None = None) -> Pat
     )
 
 
+def _digest(path: Path) -> str:
+    try:
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    except OSError as exc:
+        raise MetadataScanError("Cannot read the image for metadata verification") from exc
+
+
 def read_metadata(
     path: str | os.PathLike[str],
     *,
     exiftool_path: str | os.PathLike[str] | None = None,
+    expected_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Read content metadata, excluding SourceFile and filesystem attributes."""
+    """Read content tags. Bound scans bypass the process cache in both directions."""
 
     exiftool = resolve_exiftool(exiftool_path).resolve()
     source_path = Path(path).resolve()
-    try:
-        stat = source_path.stat()
-    except OSError:
-        stat = None
-    cache_key = (
-        str(source_path),
-        stat.st_size if stat else -1,
-        stat.st_mtime_ns if stat else -1,
-        str(exiftool),
-    )
-    if stat is not None:
+    cache_key = None
+    if expected_sha256 is None:
+        # Size and timestamps can survive an in-place metadata edit.
+        expected_sha256 = _digest(source_path)
+        cache_key = (str(source_path), expected_sha256, str(exiftool))
         with _METADATA_CACHE_LOCK:
             cached = _METADATA_CACHE.get(cache_key)
             if cached is not None:
@@ -146,7 +150,7 @@ def read_metadata(
             command,
             check=False,
             capture_output=True,
-        input=f"{source_path}\n".encode("utf-8"),
+            input=f"{source_path}\n".encode("utf-8"),
             timeout=20,
             env=environment,
         )
@@ -170,11 +174,21 @@ def read_metadata(
         raise MetadataScanError("ExifTool returned an unexpected metadata structure")
 
     metadata = payload[0]
+    if not metadata.get("File:FileType") or any(
+        key in metadata for key in ("ExifTool:Error", "ExifTool:Warning")
+    ):
+        # Diagnostic text may itself contain private input. Do not forward it.
+        raise MetadataScanError("ExifTool could not completely inspect image metadata")
+    if _digest(source_path) != expected_sha256:
+        raise MetadataScanError("Image changed during metadata verification")
+    # ExifTool groups JPEG COM alongside file properties. It is user content.
+    if "File:Comment" in metadata:
+        metadata["JPEG:Comment"] = metadata.pop("File:Comment")
     metadata.pop("SourceFile", None)
     for key in list(metadata):
         if key.startswith(("System:", "File:", "ExifTool:")):
             metadata.pop(key)
-    if stat is not None:
+    if cache_key is not None:
         with _METADATA_CACHE_LOCK:
             _METADATA_CACHE[cache_key] = deepcopy(metadata)
             _METADATA_CACHE.move_to_end(cache_key)
@@ -220,7 +234,7 @@ def metadata_residual_tags(metadata: Mapping[str, Any]) -> tuple[str, ...]:
         if not separator:
             residuals.append(key)
             continue
-        if groups_are_system_metadata(group):
+        if groups_are_system_metadata(group) and key != "File:Comment":
             continue
         if group == "JFIF" or group == "ICC_Profile" or group.startswith("ICC-"):
             continue

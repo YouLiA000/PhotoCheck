@@ -19,6 +19,7 @@ function newReview() {
     detections: [],
     selected: new Set(),
     manual: [],
+    inspected: new Set(),
     undo: [],
     redo: [],
     activeBox: -1,
@@ -155,6 +156,9 @@ function resetView() {
   }
   $('#reviewNote').hidden = true;
   $('#listNote').hidden = true;
+  $('#manualReview').open = false;
+  $('#manualChecklist').replaceChildren();
+  $('#metadataComparison').replaceChildren();
   $('#report').hidden = true;
   $('#tabs').hidden = true;
   updateManualTools();
@@ -172,7 +176,7 @@ async function choose(sourceId, title) {
 
 async function detect(file) {
   if (!state.sourceId && !file) return;
-  busy(true, '正在检测（首次会加载模型，最长约 30 秒）…');
+  busy(true, '正在检测图片和元数据，首次运行会加载模型…');
   try {
     const data = file
       ? await api('/api/analyze-upload', {method: 'POST', body: file})
@@ -215,9 +219,8 @@ function presentReview() {
   const actionable = data.actionable_count;
   $('#stageSub').textContent =
     `${data.width}×${data.height}　检出 ${actionable} 项可处置　${(data.total_ms / 1000).toFixed(1)} 秒`;
-  $('#metaNote').textContent = data.meta_count
-    ? `另有 ${data.meta_count} 条拍摄信息（GPS／时间／机型等），不出现在清单里——它们始终整图清除。`
-    : '这张图没有拍摄信息（EXIF）。';
+  $('#metaNote').textContent = metadataNote(data.source_metadata);
+  renderChecklist();
   $('#timing').textContent = Object.entries(data.timings_ms || {})
     .map(([k, v]) => `${k} ${Math.round(v)}ms`).join('　');
 
@@ -346,6 +349,61 @@ function subtypeLabel(d) {
 
 /* ---------------- 发现项清单 ---------------- */
 
+function metadataNote(source) {
+  if (!Array.isArray(source)) return '原图元数据检查记录缺失，请重新检测。';
+  if (!source.length) return '原图未检出所列元数据类别。';
+  return '原图检出' + source.map(row => row.label).join('、') + '。生成副本时统一清除。';
+}
+
+function metadataComparison(metadata) {
+  const source = metadata?.source;
+  const verified = metadata?.status === 'verified' && Array.isArray(metadata.output)
+    && metadata.output.length === 0;
+  const status = verified ? '副本经 ExifTool 回读，未检出技术白名单之外的元数据。'
+    : '副本元数据未完成核验，请重新生成。';
+  if (!source?.length) return '<p>' + esc(metadataNote(source)) + ' ' + status + '</p>';
+  const rows = source.map(row => {
+    const risk = row.risk ? ' · 风险 ' + esc(row.risk) : '';
+    return '<tr><th scope="row">' + esc(row.label) + risk + '</th><td>检出</td><td>' +
+      (verified ? '未检出' : '未核验') + '</td></tr>';
+  });
+  return '<table><thead><tr><th>元数据类别</th><th>原图</th><th>副本</th></tr></thead><tbody>' +
+    rows.join('') + '</tbody></table><p>' + status + '</p>';
+}
+
+const manualItems = ['姓名', '地址和门牌', '手写内容', '屏幕边缘', '模糊小字', '未识别的码区'];
+
+function renderChecklist() {
+  const list = $('#manualChecklist');
+  list.replaceChildren();
+  const update = () => {
+    $('#manualProgress').textContent = '已查看 ' + state.inspected.size + ' / ' + manualItems.length;
+  };
+  for (const item of manualItems) {
+    const label = document.createElement('label');
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = state.inspected.has(item);
+    input.onchange = () => {
+      if (input.checked) state.inspected.add(item);
+      else state.inspected.delete(item);
+      update();
+    };
+    label.append(input, item);
+    list.appendChild(label);
+  }
+  update();
+}
+
+function evidenceLabel(item) {
+  if (item.evidence === 'ocr_rule') {
+    return item.subtype === 'idcard' ? '文字识别 · 证件号格式' : '文字识别 · 手机号格式';
+  }
+  if (item.evidence === 'face_box') return '人脸检测 · 仅定位区域';
+  if (item.evidence === 'qr_payload') return item.decodable === false ? '码区定位' : '条码或二维码解码';
+  return '';
+}
+
 function renderList() {
   const list = $('#list');
   list.innerHTML = '';
@@ -369,6 +427,7 @@ function renderList() {
       <label for="choice-${list.childElementCount}">
         <div class="k"><i class="dot"></i>${esc(subtypeLabel(d))}<span style="color:var(--ink-3);font-weight:400"> · 风险 ${d.risk}</span></div>
         <div class="v">${esc(detail)}${esc(extra)}</div>
+        <div class="v">${esc(evidenceLabel(d))}</div>
       </label>
       <button class="mini" type="button">定位</button>`;
     el.querySelector('button').onclick = () => {
@@ -394,9 +453,9 @@ function renderList() {
 function updateHint() {
   const total = state.detections.length;
   const chosen = state.selected.size;
-  const choice = !total ? '没有自动检出的处置项，仍会清除元数据。' : chosen === total
-    ? `全部 ${total} 项将被擦除；元数据始终整图清除。`
-    : `擦除 ${chosen} 项、保留 ${total - chosen} 项；元数据始终整图清除。`;
+  const choice = !total ? '没有自动检出的遮盖项。' : chosen === total
+    ? `全部 ${total} 项将被遮盖。`
+    : `遮盖 ${chosen} 项、保留 ${total - chosen} 项。`;
   const note = state.methodNote ? `${state.methodNote}　` : '';
   $('#hintLine').textContent = `${note}${choice}　手动补框 ${state.manual.length} 个。计划版本 ${state.revision}。`;
 }
@@ -442,7 +501,7 @@ async function process() {
   drawOverlay();
   reviewNote();
   $('#btnProcess').disabled = true;
-  busy(true, '正在遮盖、复检并导出（约 5–10 秒）…');
+  busy(true, '正在遮盖、清除元数据并复检副本…');
   try {
     const report = await api('/api/process', {
       method: 'POST',
@@ -609,10 +668,10 @@ function renderReport(rep) {
   $('#dlTxt').onclick = () => deliver(rep, 'txt');
   $('#dlJson').onclick = () => deliver(rep, 'json');
 
+  $('#metadataComparison').innerHTML = metadataComparison(rep.metadata);
   $('#reportExport').innerHTML = `
     导出文件 <code>${esc(rep.export.name.slice(0, 18))}…</code><br>
-    原图 SHA-256 未变：<code>${esc((rep.export.source_sha256 || '').slice(0, 10))}…</code><br>
-    ${rep.exiftool ? '已用 ExifTool 独立复核元数据' : 'ExifTool 缺失，本次结果不得交付'}`;
+    原图 SHA-256 <code>${esc((rep.export.source_sha256 || '').slice(0, 10))}…</code>`;
 }
 
 function showAfter(rep) {

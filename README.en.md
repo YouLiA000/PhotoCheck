@@ -32,6 +32,13 @@ uncertain checks or unexpected findings. The review preview is a JPEG up to
 result offers diagnostic reports only. Regeneration invalidates earlier links.
 Changing or removing the image or either report invalidates the set.
 
+The finding list shows metadata categories without values or custom tag names.
+The report compares detected source categories with a fresh ExifTool scan of
+the export. An empty result covers only the checks performed. Missing evidence
+or an incomplete scan prevents delivery. A per-photo checklist helps review
+visible names, addresses, handwriting, screen edges, small text and missed
+codes. Its marks stay in the tab and do not change redactions or approvals.
+
 Save copies outside the temporary work folder. Generated files, including
 blocked results, can still be read from the local disk. Records expire after
 24 hours. The app attempts cleanup at startup and hourly while running.

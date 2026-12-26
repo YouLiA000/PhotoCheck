@@ -202,7 +202,9 @@ USAGE = """PhotoCheck · 照片隐私体检  v1.0
   · 手机号（含 +86 / 0086- 各种写法）、身份证号（末位 X、校验位）
   · 二维码（Wi-Fi 密码 / 名片 / 收款码 / 链接）
   · 人脸
-  · 拍摄信息（GPS、时间、机型、处理软件、缩略图）
+  · 元数据（GPS、时间、设备、软件、缩略图、备注和附加标注等）
+  · 复检报告按类别对照原图与副本，隐藏具体值。核验失败时请检查图片并运行自检。
+  · 「还需人工查看」只记录本页查看进度，需要遮盖的地方请手动补框。
   · 勾选要擦的内容 → 生成脱敏副本 → 逐区域复检 + 整图重扫
   · 请按报告提示核对预览。暂停交付时只提供诊断报告，请处理提示的问题后重新生成。
 
@@ -343,6 +345,9 @@ def _check_download(port: int, out: Path, opener) -> None:
     if (not selected or result["disposal_state"] != "passed"
             or report["disposal_state"] != "passed" or result["export"] != report["export"]
             or report["region_state"] != "passed" or result["delivery"] != report["delivery"]
+            or {r["id"] for r in detection["source_metadata"]} != {"gps", "datetime", "device", "software"}
+            or result["metadata"] != report["metadata"]
+            or report["metadata"] != {"source": detection["source_metadata"], "status": "verified", "output": []}
             or report["qr_probe_status"] != "completed" or report["plan_revision"] != 1
             or {"analysis_id", "output_path", "output_url", "export_id"}.intersection(report)
             or "output_path" in result or result["delivery"]["mode"] != "ready"

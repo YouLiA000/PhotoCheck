@@ -28,7 +28,8 @@ class ReviewFailures(unittest.TestCase):
         self.output.parent.mkdir(parents=True)
         self.output.touch()
         self.analysis = service.Analysis(
-            "one", "upload:one", self.source, {"width": 80, "height": 80, "image_id": "i"}, (), {}, ()
+            "one", "upload:one", self.source, {"width": 80, "height": 80, "image_id": "i"}, (), {}, (),
+            metadata_categories=(),
         )
         self.session.add(self.analysis)
         self.session.set_output("one", self.output)
@@ -41,13 +42,14 @@ class ReviewFailures(unittest.TestCase):
         if detections:
             self.session.analyses["one"] = service.Analysis(
                 "one", "upload:one", self.source, self.analysis.descriptor,
-                tuple(detections), {}, (),
+                tuple(detections), {}, (), metadata_categories=(),
             )
 
         def export(*args, output_dir, **kwargs):
             output = output_dir / "photo.jpg"
             output.write_bytes(b"export")
             return SimpleNamespace(
+                metadata_verified_sha256=digest,
                 export=SimpleNamespace(
                     output_path=output, output_sha256=digest, source_sha256="original",
                     source_format="JPEG", pixel_mean_abs_diff=1,
@@ -197,13 +199,14 @@ class ReviewFailures(unittest.TestCase):
                 "width": w, "height": h, "image_id": self.analysis.descriptor["image_id"],
             }
             self.session.analyses["one"] = service.Analysis(
-                "one", "upload:one", self.source, descriptor, (det,), {}, (),
+                "one", "upload:one", self.source, descriptor, (det,), {}, (), metadata_categories=(),
             )
 
             def export(*args, output_dir, **kwargs):
                 output = output_dir / "photo.png"
                 output.write_bytes(payload)
                 return SimpleNamespace(
+                    metadata_verified_sha256=digest,
                     export=SimpleNamespace(
                         output_path=output, output_sha256=digest, source_sha256="original",
                         source_format="PNG", pixel_mean_abs_diff=0,

@@ -26,9 +26,8 @@ class UnsafeExportError(ExportError):
 
     def __init__(self, residual_tags: tuple[str, ...]) -> None:
         self.residual_tags = residual_tags
-        super().__init__(
-            "sanitized export still contains metadata: " + ", ".join(residual_tags)
-        )
+        # PNG text keywords, like their values, can contain private input.
+        super().__init__("sanitized export still contains metadata")
 
 
 @dataclass(frozen=True)
@@ -85,7 +84,7 @@ def sanitize_image(
         sha256 = _sha256_file(output_path)
         pixel_mean_abs_diff = _verify_pixels(working, output_path, output_format)
         try:
-            metadata = read_metadata(output_path, exiftool_path=exiftool_path)
+            metadata = read_metadata(output_path, exiftool_path=exiftool_path, expected_sha256=sha256)
             residual_tags = metadata_residual_tags(metadata)
         except MetadataScanError:
             # K-02's documented fallback: when ExifTool is unavailable, rebuild
