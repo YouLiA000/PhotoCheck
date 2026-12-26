@@ -37,11 +37,24 @@ and marks that row. Other approvals stay in place. Regenerating a copy
 keeps the selection and manual boxes. When a detection record expires,
 the app asks before clearing that photo's record and resetting its edits.
 Review the new result before adding it back to the ZIP.
+The app moves focus to the affected photo. The queue and edits live only
+in the current tab. Browsers may suppress the confirmation requested on
+reload or close. Save your copies before ending the batch.
+
+Use Tab and Enter to choose a sample or open the file picker. Space toggles
+the focused finding. In manual mode, add a solid box to the visible area.
+With the canvas focused, use arrows to move it or Shift + arrows to resize
+from the bottom right. Hold Ctrl for ten-pixel steps. PageUp and PageDown
+cycle through boxes. Delete removes the selected box and Esc cancels a drag
+or exits manual mode. Undo and redo restore the selection without restoring
+an old approval. Narrow windows stack the image and review controls.
 
 The finding list shows metadata categories without values or custom tag names.
 The report compares detected source categories with a fresh ExifTool scan of
 the export. An empty result covers only the checks performed. Missing evidence
-or an incomplete scan prevents delivery. A per-photo checklist helps review
+or an incomplete scan prevents delivery. An ExifTool warning still stops the
+operation. The app identifies the affected step without displaying the raw
+diagnostic. A per-photo checklist helps review
 visible names, addresses, handwriting, screen edges, small text and missed
 codes. Its marks stay in the tab and do not change redactions or approvals.
 

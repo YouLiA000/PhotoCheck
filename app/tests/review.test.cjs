@@ -377,3 +377,103 @@ test('comparison loads on demand and preserves the slider when opened again', ()
   assert.equal(loads, 2);
   assert.equal(image.src, '/second');
 });
+
+function manualContext() {
+  const {context, item, calls, elements} = reviewContext();
+  vm.runInContext(readFileSync(join(__dirname, '../web/manual.js'), 'utf8'), context);
+  vm.runInContext(`
+    drawOverlay = reviewNote = updateHint = () => {};
+    Object.assign(state, {detected:true, manualMode:true, approved:true, width:100, height:80});
+    batch = [state];
+  `, context);
+  elements['#viewport'] = {focus() {}, getBoundingClientRect: () => ({left:0, top:0, right:100, bottom:80})};
+  elements['#wrap'] = {getBoundingClientRect: () => ({left:0, top:0, width:100, height:80})};
+  for (const index of [0, 1]) elements['#overlay rect[data-box="' + index + '"]'] = {scrollIntoView() {}};
+  return {context, item, calls, elements};
+}
+
+test('keyboard box starts within the visible image and keeps the original 3px minimum', () => {
+  const {context} = manualContext();
+  const canvas = {left:-300, top:-240, width:400, height:320};
+  const view = {left:0, top:0, right:100, bottom:80};
+  const [x, y, w, h] = context.centerBox(100, 80, canvas, view);
+  assert.ok(x >= 75 && y >= 60 && x + w <= 100 && y + h <= 80);
+  assert.ok(w >= 3 && h >= 3);
+  assert.equal(context.centerBox(2, 80, canvas, view), null);
+});
+
+test('keyboard edits revoke approval once, respect bounds and share undo with pointer edits', () => {
+  const {context, item, calls} = manualContext();
+  context.addCenterBox();
+  assert.equal(item.manual[0].method, 'solid');
+  assert.equal(item.approved, false);
+  assert.equal(item.result, null);
+  const first = Array.from(item.manual[0].bbox);
+  const key = (key, opts = {}) => context.boxKey({key, preventDefault() {}, ...opts});
+  key('ArrowLeft');
+  assert.equal(item.manual[0].bbox[0], first[0] - 1);
+  key('ArrowDown', {shiftKey:true});
+  assert.equal(item.manual[0].bbox[3], first[3] + 1);
+  context.stepManual(true);
+  assert.equal(item.manual[0].bbox[3], first[3]);
+  assert.equal(item.activeBox, 0);
+  context.addCenterBox();
+  key('PageUp');
+  assert.equal(item.activeBox, 0);
+  key('PageDown');
+  assert.equal(item.activeBox, 1);
+  for (let i=0; i<12; i++) key('ArrowLeft', {ctrlKey:true});
+  assert.equal(item.manual[1].bbox[0], 0);
+  const revision = item.revision;
+  key('ArrowLeft');
+  assert.equal(item.revision, revision);
+  assert.deepEqual(calls, [['/api/revoke', {analysis_id:'one', export_id:'old'}]]);
+});
+
+test('a held arrow is one undo step and redo restores the exact selected box', () => {
+  const {context, item} = manualContext();
+  context.addCenterBox();
+  context.addCenterBox();
+  const before = item.manual;
+  const history = item.undo.length;
+  for (let i=0; i<5; i++) {
+    context.boxKey({key:'ArrowRight', repeat:i > 0, preventDefault() {}});
+  }
+  assert.equal(item.undo.length, history + 1);
+  assert.equal(item.manual[1].bbox[0], before[1].bbox[0] + 5);
+  context.stepManual(true);
+  assert.equal(item.manual, before);
+  assert.equal(item.activeBox, 1);
+  context.stepManual(false);
+  assert.equal(item.activeBox, 1);
+  assert.equal(item.manual[0], before[0]);
+  assert.equal(item.approved, false);
+});
+
+test('hidden or busy canvas never intercepts arrows or edits another review', () => {
+  const {context, item} = manualContext();
+  for (const disabled of [{working:true}, {manualMode:false}, {view:'after'}, {detected:false}]) {
+    Object.assign(item, {manualMode:true, working:false, view:'detect', detected:true}, disabled);
+    context.addCenterBox();
+    context.boxKey({key:'ArrowLeft', preventDefault() { assert.fail(); }});
+    assert.equal(item.manual.length, 0);
+    assert.equal(item.revision, 1);
+  }
+});
+
+test('navigation warning covers unfinished work but never follows successful cleanup', async () => {
+  const {context, item} = reviewContext();
+  let prompts = 0;
+  const leave = () => context.warnBeforeLeave({preventDefault() { prompts++; }});
+  item.result = null;
+  leave();
+  assert.equal(prompts, 0);
+  vm.runInContext('batch = [state]', context);
+  leave();
+  assert.equal(prompts, 1);
+  context.location = {replace() {}};
+  context.api = async () => ({cleared:true});
+  await context.clearReviews(['one']);
+  leave();
+  assert.equal(prompts, 1);
+});

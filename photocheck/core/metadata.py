@@ -40,6 +40,10 @@ class MetadataScanError(ValueError):
     """Raised when ExifTool cannot return a trustworthy metadata record."""
 
 
+class ExifToolWarningError(MetadataScanError):
+    """The scan returned a warning. Never propagate the diagnostic text."""
+
+
 def find_bundled_exiftool(root: str | os.PathLike[str] | None = None) -> Path | None:
     """Return the ExifTool shipped under ``tools/`` or ``runtime/``.
 
@@ -174,11 +178,11 @@ def read_metadata(
         raise MetadataScanError("ExifTool returned an unexpected metadata structure")
 
     metadata = payload[0]
-    if not metadata.get("File:FileType") or any(
-        key in metadata for key in ("ExifTool:Error", "ExifTool:Warning")
-    ):
+    if not metadata.get("File:FileType") or "ExifTool:Error" in metadata:
         # Diagnostic text may itself contain private input. Do not forward it.
         raise MetadataScanError("ExifTool could not completely inspect image metadata")
+    if "ExifTool:Warning" in metadata:
+        raise ExifToolWarningError("ExifTool reported a metadata warning")
     if _digest(source_path) != expected_sha256:
         raise MetadataScanError("Image changed during metadata verification")
     # ExifTool groups JPEG COM alongside file properties. It is user content.

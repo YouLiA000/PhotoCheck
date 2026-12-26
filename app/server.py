@@ -48,9 +48,14 @@ def _public_error(exc: Exception) -> str:
     """Return a user-safe message without raw identifiers or tracebacks."""
 
     from photocheck.core import MetadataScanError, UnsafeExportError, VerificationError
+    from photocheck.core.metadata import ExifToolWarningError
 
     if isinstance(exc, UnsafeExportError):
         return "副本仍含需清除的元数据，已停止导出。请检查原图并重新生成。"
+    if isinstance(exc, ExifToolWarningError) or isinstance(exc.__cause__, ExifToolWarningError):
+        if isinstance(exc, VerificationError):
+            return "ExifTool 返回告警，副本元数据核验未完成，已停止导出。请重新生成，若仍失败请运行自检。"
+        return "ExifTool 返回告警，原图元数据检查未完成。请从原始来源重新获取完整图片后再试。"
     if isinstance(exc, VerificationError) and isinstance(exc.__cause__, MetadataScanError):
         return "副本元数据核验未完成，已停止导出。请运行自检后重试。"
     if isinstance(exc, MetadataScanError) or isinstance(exc.__cause__, MetadataScanError):

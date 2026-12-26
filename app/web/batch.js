@@ -24,9 +24,11 @@ async function openReview(item) {
   renderBatch();
   if (state.detected) {
     presentReview();
+    $('#stageTitle').focus();
   } else {
     await detect(item.file);
     renderBatch();
+    if (item.error) focusBatchRow(item);
   }
 }
 
@@ -45,25 +47,33 @@ function batchStatus(item) {
   return '未检测';
 }
 
+function focusBatchRow(item) {
+  const row = $('#batchList').children?.[batch.indexOf(item)];
+  row?.focus();
+}
+
 function renderBatch() {
   $('#batch').hidden = false;
   $('#samplesPanel').hidden = true;
   $('#uploadPanel').hidden = true;
   const list = $('#batchList');
-  list.replaceChildren();
-  for (const item of batch) {
-    const row = document.createElement('button');
-    row.className = 'batch-item';
+  // The file list is fixed for a batch. Reuse its buttons across status changes.
+  batch.forEach((item, index) => {
+    let row = list.children[index];
+    if (!row) {
+      row = document.createElement('button');
+      row.className = 'batch-item';
+      row.append(document.createElement('span'), document.createElement('small'));
+      row.onclick = () => openReview(batch[index]);
+      list.appendChild(row);
+    }
     row.setAttribute('aria-current', String(item === state));
-    const name = document.createElement('span');
+    const [name, status] = row.children;
     name.textContent = item.title;
     name.title = item.title;
-    const status = document.createElement('small');
     status.textContent = batchStatus(item);
-    row.append(name, status);
-    row.onclick = () => openReview(item);
-    list.appendChild(row);
-  }
+    row.classList.toggle('needs-review', !!item.recovery || !!item.error);
+  });
   const count = batch.filter(item => item.approved).length;
   $('#batchCount').textContent = count + ' / ' + batch.length;
   $('#saveBatch').disabled = !count;
@@ -105,6 +115,7 @@ function markForRecovery(item, action) {
 async function downloadBatch() {
   const items = approvedExports();
   if (!items.length || state.working) return;
+  let failed;
   busy(true, '正在核对并打包…');
   try {
     await downloadFile('/api/batch', 'PhotoCheck.zip', {items});
@@ -114,11 +125,15 @@ async function downloadBatch() {
     if (sent && ['regenerate', 'redetect'].includes(err.recovery)) {
       const item = batch.find(row => row.analysisId === sent.analysis_id &&
         row.result?.export_id === sent.export_id);
-      if (item) markForRecovery(item, err.recovery);
+      if (item) {
+        markForRecovery(item, err.recovery);
+        failed = item;
+      }
     }
     toast(err.message, true);
   } finally {
     busy(false);
+    if (failed) focusBatchRow(failed);
   }
 }
 
