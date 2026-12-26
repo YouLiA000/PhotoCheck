@@ -1,12 +1,23 @@
 from __future__ import annotations
 
 import unittest
-from pathlib import Path
+from unittest.mock import patch
 
 from tools import bench_reference, make_k03_reference
 
 
 class K03ReferenceTests(unittest.TestCase):
+    def test_power_probe_allocates_the_whole_windows_structure(self) -> None:
+        def plugged_in(pointer):
+            buffer = pointer._obj
+            self.assertEqual(bench_reference.ctypes.sizeof(buffer), 12)
+            buffer[0] = 1
+            return 1
+
+        with patch.object(bench_reference.ctypes, "windll", create=True) as win:
+            win.kernel32.GetSystemPowerStatus.side_effect = plugged_in
+            self.assertEqual(bench_reference._host_state()["power"], "ac")
+
     def test_reference_specs_match_frozen_contract(self) -> None:
         expected = [
             (900, 620, 4, 76),

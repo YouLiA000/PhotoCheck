@@ -97,11 +97,11 @@ def ingest_image(
             if getattr(opened, "n_frames", 1) != 1:
                 raise ImageIngestError("animated images are not supported")
             opened.load()
-            canonical = ImageOps.exif_transpose(opened)
-            if canonical.mode not in {"RGB", "RGBA"}:
-                canonical = canonical.convert("RGB")
-            canonical.load()
-            working_image = canonical.copy()
+            # exif_transpose returns an independent image even for orientation 1.
+            working_image = ImageOps.exif_transpose(opened)
+            if working_image.mode not in {"RGB", "RGBA"}:
+                working_image = working_image.convert("RGB")
+        del source_bytes
     except ImageIngestError:
         raise
     except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError) as exc:

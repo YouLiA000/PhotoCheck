@@ -4,6 +4,7 @@ import hashlib
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
@@ -60,11 +61,47 @@ class BatchExportTests(unittest.TestCase):
     def test_changed_or_missing_output_aborts_whole_batch(self):
         path = self.root / "second.jpg"
         path.write_bytes(b"modified")
-        with self.assertRaises(ValueError):
-            service.write_batch_zip(self.items, BytesIO())
-        path.unlink()
-        with self.assertRaises(FileNotFoundError):
-            service.write_batch_zip(self.items, BytesIO())
+        for missing in (False, True):
+            if missing:
+                path.unlink()
+            stream = BytesIO()
+            with self.assertRaises(service.BatchItemError) as failure:
+                service.write_batch_zip(self.items, stream)
+            self.assertEqual((failure.exception.index, failure.exception.recovery), (1, "regenerate"))
+            self.assertEqual(stream.getvalue(), b"")
+            service.write_batch_zip(self.items[:1], stream)
+            with ZipFile(stream) as archive:
+                self.assertEqual(archive.read("photo-01.jpg"), b"first")
+
+    def test_large_member_streams_without_reading_whole_file(self):
+        snapshot = service.SESSION.published["first"]
+        raw = bytes(range(256)) * 3100 + b"tail"
+        snapshot.image.write_bytes(raw)
+        sha = hashlib.sha256(raw).hexdigest()
+        service.SESSION.publish("first", replace(snapshot, sha256=sha))
+        request = dict(self.items[0], sha256=sha)
+        stream = BytesIO()
+        with patch.object(Path, "read_bytes", side_effect=AssertionError("unbounded read")):
+            service.write_batch_zip([request], stream)
+            self.assertEqual(service.SESSION.read_export(request, "reveal")[1], b"")
+        with ZipFile(stream) as archive:
+            self.assertEqual(archive.read("photo-01.jpg"), raw)
+        snapshot.image.write_bytes(raw[:-1] + b"x")
+        with self.assertRaises(service.BatchItemError):
+            service.write_batch_zip([request], BytesIO())
+
+    def test_storage_error_does_not_invalidate_review(self):
+        class Full(BytesIO):
+            def write(self, data):
+                if self.tell() > 0:
+                    raise OSError("no space")
+                return super().write(data)
+
+        stream = Full()
+        with self.assertRaises(OSError):
+            service.write_batch_zip(self.items, stream)
+        self.assertEqual(stream.getvalue(), b"")
+        service.write_batch_zip(self.items, BytesIO())
 
     def test_failed_review_is_excluded(self):
         path = self.root / "first.json"

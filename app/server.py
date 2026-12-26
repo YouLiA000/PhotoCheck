@@ -313,6 +313,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({k: v for k, v in result.items() if k != "output_path"})
             else:
                 self._error(HTTPStatus.NOT_FOUND, "未知接口")
+        except service.BatchItemError as exc:
+            self._json({"error": str(exc), "item_index": exc.index, "recovery": exc.recovery},
+                       HTTPStatus.BAD_REQUEST)
+        except service.ExpiredAnalysis as exc:
+            self._json({"error": str(exc), "recovery": "redetect"}, HTTPStatus.BAD_REQUEST)
         except (ValueError, FileNotFoundError, RuntimeError) as exc:
             self._error(HTTPStatus.BAD_REQUEST, _public_error(exc))
         except Exception as exc:  # noqa: BLE001

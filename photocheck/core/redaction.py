@@ -12,6 +12,7 @@ from PIL import Image, ImageDraw
 
 from photocheck.contract import validate_record
 
+from ._pixels import clean_copy
 from .ingest import IngestedImage
 
 SUPPORTED_METHODS = frozenset({"solid", "blur", "mosaic"})
@@ -94,7 +95,7 @@ def apply_redactions(
     if plan.get("image_id") != image_id:
         raise RedactionError("redaction plan belongs to another image")
 
-    working = _working_copy(image)
+    working = clean_copy(image, "RGBA" if image.mode == "RGBA" else "RGB")
     detection_by_id = {detection["id"]: detection for detection in detections}
     ordered_items = sorted(
         plan.get("items", []),
@@ -162,17 +163,6 @@ def _method_for_item(
     if finding is not None and finding["kind"] in {"qr", "face"}:
         return "solid"
     return str(item["method"])
-
-
-def _working_copy(image: Image.Image) -> Image.Image:
-    if image.mode == "RGBA":
-        source = image.convert("RGBA")
-    else:
-        source = image.convert("RGB")
-    rebuilt = Image.new(source.mode, source.size)
-    rebuilt.paste(source)
-    rebuilt.info.clear()
-    return rebuilt
 
 
 def _gaussian_kernel_size(width: int, height: int) -> int:

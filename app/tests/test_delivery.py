@@ -246,6 +246,34 @@ def assert_expired(client, report, item, example):
     assert_gates(client, item, False, example.raw)
 
 
+def test_zip_failure_identifies_selected_index_without_file_details(client, records, example):
+    _, item = generate(client, example)
+    path = service.SESSION.published[records].txt_path
+    path.write_bytes(b"unrelated")
+    status, body = client("/api/batch", {"items": [item]})
+    assert status == 400
+    assert json.loads(body) == {
+        "error": "未生成 ZIP，所选第 1 张需要重新生成并再次确认",
+        "item_index": 0, "recovery": "regenerate",
+    }
+    assert records.encode() not in body and path.name.encode() not in body
+    _, fresh = generate(client, example)
+    assert client("/api/batch", {"items": [fresh]})[0] == 200
+
+
+def test_expired_detection_requires_a_new_review_and_keeps_cleanup_available(client, records, example):
+    _, item = generate(client, example)
+    session = service.SESSION
+    session.analyses[records] = replace(session.analyses[records], created_at=0)
+    for route, payload in (("/api/batch", {"items": [item]}), ("/api/process", example.request)):
+        status, body = client(route, payload)
+        assert status == 400 and json.loads(body)["recovery"] == "redetect"
+    assert service.cleanup_analysis(records)["cleared"]
+    status, body = client("/api/batch", {"items": [item]})
+    assert status == 400 and json.loads(body)["recovery"] == "redetect"
+    assert service.cleanup_analysis(records)["already_cleared"]
+
+
 def test_regenerate_identical_bytes_rejects_old_requests_and_late_revoke(client, example):
     old, first = generate(client, example)
     new, second = generate(client, example)
@@ -283,7 +311,11 @@ def test_input_or_report_failure_never_publishes_partial_work(client, records, e
     assert_expired(client, report, item, example)
     session = service.SESSION
     session.analyses[records] = replace(session.analyses[records], source_sha256="changed")
-    assert client("/api/process", example.request)[0] == 400
+    status, body = client("/api/process", example.request)
+    assert status == 400 and json.loads(body)["recovery"] == "redetect"
+    session.analyses[records].path.unlink()
+    status, body = client("/api/process", example.request)
+    assert status == 400 and json.loads(body)["recovery"] == "redetect"
     assert not list(service.OUTPUTS.iterdir()) and not session.published
 
 

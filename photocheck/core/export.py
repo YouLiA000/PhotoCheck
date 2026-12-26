@@ -10,6 +10,7 @@ from pathlib import Path
 
 from PIL import Image, ImageChops, ImageCms, ImageStat, PngImagePlugin
 
+from ._pixels import clean_copy, tiles
 from .ingest import IngestedImage
 from .metadata import MetadataScanError, metadata_residual_tags, read_metadata
 
@@ -81,6 +82,7 @@ def sanitize_image(
     try:
         encoded = _encode_sanitized_image(working, output_format)
         output_path = _write_unique(output_dir, encoded, output_format)
+        del encoded
         sha256 = _sha256_file(output_path)
         pixel_mean_abs_diff = _verify_pixels(working, output_path, output_format)
         try:
@@ -116,14 +118,8 @@ def _working_copy(image: Image.Image, output_format: str) -> Image.Image:
     except (OSError, ValueError) as exc:
         raise ExportError("image pixels are unavailable") from exc
 
-    if output_format == "PNG" and image.mode == "RGBA":
-        source = image.convert("RGBA")
-    else:
-        source = image.convert("RGB")
-    rebuilt = Image.new(source.mode, source.size)
-    rebuilt.paste(source)
-    rebuilt.info.clear()
-    return rebuilt
+    mode = "RGBA" if output_format == "PNG" and image.mode == "RGBA" else "RGB"
+    return clean_copy(image, mode)
 
 
 def _encode_sanitized_image(image: Image.Image, output_format: str) -> bytes:
@@ -203,9 +199,17 @@ def _verify_pixels(
                 raise ExportError("sanitized image format does not match its extension")
             if decoded.size != expected.size:
                 raise ExportError("sanitized image dimensions changed")
-            actual = decoded.convert(expected.mode)
-            difference = ImageChops.difference(expected, actual)
-            mean = sum(ImageStat.Stat(difference).mean) / len(difference.getbands())
+            # Combine counts, not tile means. Edge tiles may have fewer pixels.
+            bands = len(expected.getbands())
+            histogram = [0] * (256 * bands)
+            for box in tiles((0, 0, *expected.size)):
+                actual = decoded.crop(box)
+                if actual.mode != expected.mode:
+                    actual = actual.convert(expected.mode)
+                difference = ImageChops.difference(expected.crop(box), actual)
+                for i, count in enumerate(difference.histogram()):
+                    histogram[i] += count
+            mean = sum(ImageStat.Stat(histogram).mean) / bands
             if output_format == "PNG" and mean != 0:
                 raise ExportError("lossless PNG export changed pixel values")
             return float(mean)
