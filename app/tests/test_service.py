@@ -25,6 +25,9 @@ class FakeIngested:
         self.image = object()
         self.detections = ()
 
+    def get_raw_metadata(self):
+        return {}
+
     def __enter__(self) -> "FakeIngested":
         return self
 
@@ -306,6 +309,7 @@ class ServiceAnalysisTests(unittest.TestCase):
                 output = Path(kwargs["output_dir"]) / f"{plan.get('image_id', 'image')}.jpg"
                 output.write_bytes(b"generated")
                 return SimpleNamespace(
+                    metadata_verified_sha256=hashlib.sha256(b"generated").hexdigest(),
                     export=SimpleNamespace(
                         output_path=str(output), output_sha256=hashlib.sha256(b"generated").hexdigest(),
                         source_sha256="source",

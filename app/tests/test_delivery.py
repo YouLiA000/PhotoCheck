@@ -33,6 +33,7 @@ def records(tmp_path, monkeypatch):
     source.write_bytes(b"local-only")
     service.SESSION.add(service.Analysis(
         key, "upload:" + key, source, {"image_id": "img", "width": 32, "height": 32}, (), {}, (),
+        metadata_categories=(),
     ))
     return key
 
@@ -102,6 +103,7 @@ def example(records, monkeypatch):
     Image.new("RGB", (32, 32), "navy").save(buf, "PNG")
     raw = buf.getvalue()
     data = SimpleNamespace(
+        metadata_verified_sha256=hashlib.sha256(raw).hexdigest(),
         verification={"image_id": "img", "plan_revision": 1, "disposal_state": "passed", "checks": [
             {"region_id": "manual-001", "method": "solid_black_region", "status": "passed"}
         ], "residuals": []},
@@ -170,6 +172,7 @@ def assert_gates(client, item, expected, raw):
     ("inconsistent", "failed", "blocked"), ("no_scan", "pending", "blocked"),
     ("no_tool", "pending", "blocked"), ("wrong_image", "pending", "blocked"),
     ("stale_checks", "failed", "blocked"), ("duplicate_qr", "failed", "blocked"),
+    ("wrong_digest", "pending", "blocked"), ("missing_metadata", "pending", "blocked"),
 ])
 def test_one_decision_across_all_routes(scenario, state, mode, client, records, example, monkeypatch):
     if scenario in {"retained", "duplicate_qr"}:
@@ -205,12 +208,20 @@ def test_one_decision_across_all_routes(scenario, state, mode, client, records, 
         monkeypatch.setattr(service, "_EXIFTOOL", None)
     elif scenario == "wrong_image":
         example.full_recheck["image_id"] = "different"
+    elif scenario == "wrong_digest":
+        example.metadata_verified_sha256 = "stale"
+    elif scenario == "missing_metadata":
+        del example.metadata_verified_sha256
 
     report, item = generate(client, example)
     saved = json.loads(client(report["reports"]["json"])[1])
     text = client(report["reports"]["txt"])[1].decode()
     assert not {"analysis_id", "output_path", "export_id", "reports", "output_url"} & saved.keys()
     assert saved["delivery"] == report["delivery"]
+    assert saved["metadata"] == report["metadata"]
+    if scenario in {"wrong_digest", "missing_metadata", "no_tool"}:
+        assert saved["metadata"]["output"] is None
+        assert "未完成核验" in text and "副本经 ExifTool 回读" not in text
     assert saved["region_state"] == report["region_state"]
     assert saved["disposal_state"] == report["disposal_state"] == state
     assert report["delivery"]["mode"] == mode

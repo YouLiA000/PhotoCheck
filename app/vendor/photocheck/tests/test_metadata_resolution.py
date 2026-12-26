@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import tempfile
 import unittest
@@ -63,7 +64,7 @@ class ExifToolResolutionTests(unittest.TestCase):
             image.write_bytes(b"image")
             executable = root / "exiftool.exe"
             executable.write_bytes(b"tool")
-            completed = mock.Mock(returncode=0, stdout=b'[{"EXIF:Model":"x"}]', stderr=b"")
+            completed = mock.Mock(returncode=0, stdout=b'[{"File:FileType":"JPEG","EXIF:Model":"x"}]')
             with (
                 mock.patch.object(metadata, "resolve_exiftool", return_value=executable),
                 mock.patch.object(metadata.subprocess, "run", return_value=completed) as run,
@@ -73,3 +74,45 @@ class ExifToolResolutionTests(unittest.TestCase):
             self.assertEqual(first, {"EXIF:Model": "x"})
             self.assertEqual(second, first)
             self.assertEqual(run.call_count, 1)
+
+    def test_preserved_mtime_does_not_reuse_previous_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / "sample.jpg"
+            image.write_bytes(b"first")
+            before = image.stat()
+            with mock.patch.object(metadata.subprocess, "run", side_effect=[
+                mock.Mock(returncode=0, stdout=b'[{"File:FileType":"JPEG"}]'),
+                mock.Mock(returncode=0, stdout=b'[{"File:FileType":"JPEG","File:Comment":"test"}]'),
+            ]) as run:
+                self.assertEqual(metadata.read_metadata(image, exiftool_path=image), {})
+                image.write_bytes(b"other")
+                os.utime(image, ns=(before.st_atime_ns, before.st_mtime_ns))
+                observed = metadata.read_metadata(image, exiftool_path=image)
+                self.assertEqual(metadata.metadata_residual_tags(observed), ("JPEG:Comment",))
+                self.assertEqual(run.call_count, 2)
+
+    def test_bound_scans_are_fresh_and_do_not_store_raw_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / "sample.jpg"
+            image.write_bytes(b"first")
+            digest = hashlib.sha256(b"first").hexdigest()
+            result = mock.Mock(returncode=0, stdout=b'[{"File:FileType":"JPEG","IFD0:Model":"test"}]')
+            with mock.patch.object(metadata.subprocess, "run", return_value=result) as run:
+                for _ in range(2):
+                    metadata.read_metadata(image, exiftool_path=image, expected_sha256=digest)
+                self.assertEqual(run.call_count, 2)
+                self.assertFalse(metadata._METADATA_CACHE)
+                with self.assertRaises(metadata.MetadataScanError):
+                    metadata.read_metadata(image, exiftool_path=image, expected_sha256="wrong")
+
+    def test_incomplete_scans_never_become_an_empty_success(self):
+        for payload in (
+            b'[{}]', b'[{"File:FileType":"JPEG","ExifTool:Error":"private-text"}]',
+            b'[{"File:FileType":"JPEG","ExifTool:Warning":"private-text"}]',
+        ):
+            with self.subTest(payload=payload), mock.patch.object(
+                metadata.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=payload),
+            ):
+                with self.assertRaises(metadata.MetadataScanError) as caught:
+                    metadata.read_metadata(__file__, exiftool_path=__file__)
+                self.assertNotIn("private-text", str(caught.exception))

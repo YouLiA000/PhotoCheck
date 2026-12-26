@@ -51,6 +51,11 @@ def decide(report: dict[str, Any], image_id: str, verification: dict) -> dict[st
         reasons.append("二维码形状检查未完成，请重新生成")
     if not report["exiftool"]:
         reasons.append("请恢复 ExifTool 后重新生成")
+    else:
+        metadata = report.get("metadata") or {}
+        if (metadata.get("status") != "verified" or metadata.get("output") != []
+                or not isinstance(metadata.get("source"), list)):
+            reasons.append("元数据核验记录不完整，请重新检测并生成副本")
 
     blocked = bool(reasons)
     if not blocked:

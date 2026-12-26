@@ -20,6 +20,7 @@ class ProcessingResult:
     export: SanitizedExport
     verification: dict[str, Any]
     full_recheck: dict[str, Any] | None = None
+    metadata_verified_sha256: str | None = None
 
 
 def process_and_export(
@@ -59,6 +60,7 @@ def process_and_export(
                 decisions=decisions,
                 exiftool_path=exiftool_path,
                 content_probe=content_probe,
+                expected_sha256=exported.output_sha256,
             )
         except VerificationError:
             exported.output_path.unlink(missing_ok=True)
@@ -73,4 +75,9 @@ def process_and_export(
         if run_full_recheck
         else None
     )
-    return ProcessingResult(export=exported, verification=report, full_recheck=recheck)
+    # Only K-09 performs the mandatory, digest-bound ExifTool read. K-02
+    # alone may have used its structural fallback and cannot attest to this.
+    return ProcessingResult(
+        export=exported, verification=report, full_recheck=recheck,
+        metadata_verified_sha256=exported.output_sha256,
+    )

@@ -220,3 +220,55 @@ test('replacing an image stops on cancellation or failed cleanup', async () => {
   context.api = async () => ({already_cleared: true});
   assert.equal(await context.releaseCurrent(), true);
 });
+
+test('metadata comparison distinguishes absence, unknown and verified output', () => {
+  const {context} = reviewContext();
+  const rows = [{id: 'gps', label: '位置坐标', risk: 3}, {id: 'author', label: '作者或版权'}];
+  assert.match(context.metadataNote(rows), /位置坐标、作者或版权/);
+  assert.match(context.metadataNote([]), /未检出所列/);
+  assert.match(context.metadataNote(null), /缺失/);
+  for (const output of [null, undefined, ['unexpected']]) {
+    const html = context.metadataComparison({status: 'verified', source: rows, output});
+    assert.match(html, /未核验/);
+    assert.doesNotMatch(html, /副本经 ExifTool/);
+  }
+  const html = context.metadataComparison({source: rows, output: [], status: 'verified'});
+  assert.equal((html.match(/<td>未检出/g) || []).length, 2);
+  assert.match(html, /位置坐标 · 风险 3/);
+  assert.doesNotMatch(html, /作者或版权 · 风险/);
+  assert.match(html, /副本经 ExifTool/);
+});
+
+test('checklist marks stay local to each photo and independent of export approval', () => {
+  const {context, item, elements} = reviewContext();
+  const list = [];
+  elements['#manualChecklist'] = {
+    replaceChildren() { list.length = 0; }, appendChild(row) { list.push(row); },
+  };
+  context.document.createElement = () => ({append(input, text) { Object.assign(this, {input, text}); }});
+  const other = context.newReview();
+  context.renderChecklist();
+  assert.equal(list.length, 6);
+  const request = JSON.stringify(context.exportRequest(item));
+  list[0].input.checked = true;
+  list[0].input.onchange();
+  assert.equal(item.inspected.size, 1);
+  assert.equal(item.approved, false);
+  assert.equal(JSON.stringify(context.exportRequest(item)), request);
+  assert.equal(item.revision, 1);
+  context.other = other;
+  context.first = item;
+  vm.runInContext('state = other; renderChecklist()', context);
+  assert.equal(list.some(row => row.input.checked), false);
+  vm.runInContext('state = first; renderChecklist()', context);
+  assert.equal(list[0].input.checked, true);
+  assert.match(elements['#manualProgress'].textContent, /1 \/ 6/);
+});
+
+test('evidence labels describe only the detector actually used', () => {
+  const {context} = reviewContext();
+  assert.match(context.evidenceLabel({evidence:'face_box'}), /仅定位/);
+  assert.match(context.evidenceLabel({evidence:'ocr_rule', subtype:'phone'}), /手机号格式/);
+  assert.match(context.evidenceLabel({evidence:'qr_payload', decodable:false}), /码区定位/);
+  assert.equal(context.evidenceLabel({evidence:'unknown'}), '');
+});

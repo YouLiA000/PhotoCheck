@@ -33,6 +33,7 @@ def verify_redacted_export(
     decisions: Iterable[Mapping[str, Any]] = (),
     exiftool_path: str | os.PathLike[str] | None = None,
     content_probe: ContentProbe | None = None,
+    expected_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Verify a final file and return a v4 VerificationReport."""
 
@@ -53,11 +54,13 @@ def verify_redacted_export(
             if output.size != ingested.image.size:
                 raise VerificationError("final output dimensions differ from the working image")
             try:
-                metadata = read_metadata(path, exiftool_path=exiftool_path)
+                metadata = read_metadata(
+                    path, exiftool_path=exiftool_path, expected_sha256=expected_sha256,
+                )
+                if metadata_residual_tags(metadata):
+                    raise MetadataScanError("final output still contains content metadata")
             except MetadataScanError as exc:
                 raise VerificationError("final metadata scan failed") from exc
-            if metadata_residual_tags(metadata):
-                raise VerificationError("final output still contains content metadata")
 
             probe = content_probe or _default_content_probe
             checks = [

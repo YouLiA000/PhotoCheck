@@ -54,13 +54,12 @@
     </section>
 
     <section class="scope">
-      <h2>它查五类</h2>
+      <h2>自动检查范围</h2>
       <ul>
         <li><b>文字</b>手机号 · 身份证号</li>
         <li><b>二维码</b>Wi-Fi 密码 · 名片 · 收款码 · 链接</li>
         <li><b>人脸</b>可见人脸区域</li>
-        <li><b>拍摄信息</b>GPS · 时间 · 机型 · 软件 · 缩略图</li>
-        <li><b>处置决定</b>擦哪些、留哪些</li>
+        <li><b>元数据</b>位置 · 时间 · 设备 · 缩略图 · 附加标注等</li>
       </ul>
     </section>
   </aside>
@@ -148,13 +147,14 @@
       <div class="list" id="list">
         <div class="empty">检出结果会出现在这里</div>
       </div>
-      <!-- 这句话是给"图上明明有号码、却没被框出来"这种情况的解释。
-           措辞刻意写"不代表安全"而不是"判定为不敏感"：规则管不到 ≠ 它不隐私，
-           境外号、座机、证件号变体都在规则之外，说错了会给人假的安心。 -->
-      <p class="list-note" id="listNote" hidden>
-        未框出<b>不代表安全</b>：位数不符、座机、订单号、境外号等都不在手机号规则范围内，
-        不会被自动遮盖。确实需要处理的，用「手动补框」。
-      </p>
+      <div class="list-note" id="listNote" hidden>
+        未框出<b>不代表安全</b>。座机、订单号、境外号码可能漏检，请按需手动补框。
+        <details id="manualReview">
+          <summary>还需人工查看 <span id="manualProgress"></span></summary>
+          <p>勾选仅标记已查看的内容，不会遮盖图片或写入报告。</p>
+          <div id="manualChecklist"></div>
+        </details>
+      </div>
     </section>
 
     <section class="controls">
@@ -168,7 +168,7 @@
       </label>
       <button class="primary" id="btnProcess" disabled>生成脱敏副本</button>
       <button class="mini" id="cleanup" hidden>清除本次记录</button>
-      <p class="hint-line" id="hintLine">勾选 = 擦掉，取消 = 保留；元数据始终整图清除。</p>
+      <p class="hint-line" id="hintLine">勾选发现项可遮盖，取消则保留。生成副本时统一清除元数据。</p>
     </section>
 
     <section class="report" id="report" hidden>
@@ -178,6 +178,7 @@
       </div>
       <div class="delivery" id="delivery" role="status"></div>
       <button id="approve" class="mini" hidden>确认加入 ZIP</button>
+      <div id="metadataComparison"></div>
       <div class="kv" id="reportKv"></div>
       <div class="checks" id="reportChecks"></div>
       <div class="export" id="reportExport"></div>
