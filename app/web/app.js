@@ -164,6 +164,7 @@ function resetView() {
 
 async function choose(sourceId, title) {
   if (state.working || batch.length) return;
+  if (state.analysisId && !await releaseCurrent()) return;
   state = { ...newReview(), sourceId, title, autoRun: state.autoRun };
   resetView();
   await detect();
@@ -228,10 +229,7 @@ function presentReview() {
   updateHint();
   if (state.result) {
     renderReport(state.result);
-    showAfter(state.result);
-    showCompare(state.result.output_url);
-    $('#tabs').hidden = false;
-    setView('after');
+    presentOutput(state.result);
   }
 }
 
@@ -248,7 +246,7 @@ function reviewNote() {
     }));
     notes.push([...names].join('、') + '检测受限，请人工复核。');
   }
-  if (rep && rep.qr_probe_status !== 'completed') notes.push('二维码形状检查未完成，请重新生成副本后再打包。');
+  if (rep && rep.qr_probe_status !== 'completed') notes.push('二维码形状检查未完成，请重新生成副本。');
   if (rep?.full_recheck?.unplanned?.some(item => item.kind === 'qr')) {
     notes.push('整图重扫发现计划外二维码，请补框后重新生成。');
   } else if (rep?.full_recheck?.unplanned_count) {
@@ -276,7 +274,7 @@ function renderStage() {
   wrap.classList.add('ready');
   zoomTo(1);
   $('#viewport').scrollTo(0, 0);
-  img.src = `/api/source-image?source=${encodeURIComponent(state.sourceId)}&v=${Date.now()}`;
+  img.src = state.info.image_url;
   img.hidden = false;
   $('#placeholder').hidden = true;
   drawOverlay();
@@ -403,10 +401,21 @@ function updateHint() {
   $('#hintLine').textContent = `${note}${choice}　手动补框 ${state.manual.length} 个。计划版本 ${state.revision}。`;
 }
 
+function revokeExport(previous) {
+  if (previous.export_id) {
+    api('/api/revoke', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({analysis_id: previous.analysis_id, export_id: previous.export_id}),
+    }).catch(() => toast('旧链接撤销未确认，请重新生成或清除记录', true));
+  }
+}
+
 function invalidateResult(message) {
   if (!state.result) return;
+  revokeExport(state.result);
   state.result = null;
   state.approved = false;
+  for (const id of ['afterImg', 'cmpAfter']) $('#' + id).removeAttribute('src');
   if (batch.length) renderBatch();
   $('#report').hidden = true;
   $('#tabs').hidden = true;
@@ -449,6 +458,7 @@ async function process() {
     });
     if (analysisId !== state.analysisId || revision !== state.revision ||
         report.analysis_id !== analysisId || report.plan_revision !== revision) {
+      revokeExport(report);
       toast('方案已变化，请重新生成副本', true);
       return;
     }
@@ -457,17 +467,75 @@ async function process() {
     reviewNote();
     drawOverlay();
     renderReport(report);
-    showAfter(report);
-    showCompare(report.output_url);
-    $('#tabs').hidden = false;
-    // 默认看「处理后整图」：对比视图左半边是原图，容易被误认为"没盖干净"
-    setView(report.undecoded_qr && report.undecoded_qr.length ? 'detect' : 'after');
-    toast('已生成脱敏副本，原图未被修改');
+    presentOutput(report);
+    if (!canApprove(report)) toast('本次副本无法交付，请查看复检报告', true);
+    else if (report.delivery.mode === 'confirm') toast('请先核对预览和复检提示');
+    else toast('已生成脱敏副本，原图未被修改');
   } catch (err) {
     toast(err.message, true);
   } finally {
     busy(false);
     $('#btnProcess').disabled = false;
+  }
+}
+
+function presentOutput(rep) {
+  const preview = canApprove(rep) && rep.output_url;
+  $('#tabs').hidden = !preview;
+  if (preview) {
+    showAfter(rep);
+    showCompare(rep.output_url);
+  }
+  setView(preview ? 'after' : 'detect');
+}
+
+function confirmExport(rep, action) {
+  if (!canApprove(rep)) return false;
+  return rep.delivery.mode === 'ready' ||
+    confirm(rep.delivery.reasons.join('，') + '。已核对这张副本并确认' + action + '？');
+}
+
+function exportRequest(item) {
+  return {
+    analysis_id: item.analysisId, revision: item.revision, export_id: item.result.export_id,
+    sha256: item.result.export.sha256, confirmed: true,
+  };
+}
+
+async function downloadFile(path, filename, payload) {
+  const res = await fetch(path, payload ? {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload),
+  } : {});
+  if (!res.ok) throw new Error((await res.json()).error || '下载失败');
+  const url = URL.createObjectURL(await res.blob());
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+async function deliver(rep, kind) {
+  if (state.working || state.result !== rep) return;
+  const report = kind === 'json' || kind === 'txt';
+  if (!report && !confirmExport(rep, kind === 'image' ? '保存副本' : '打开副本所在文件夹')) return;
+  busy(true, '正在核对文件和版本…');
+  try {
+    if (report) {
+      await downloadFile(rep.reports[kind], 'PhotoCheck-report.' + kind);
+    } else if (kind === 'image') {
+      await downloadFile('/api/download', rep.export.name, exportRequest(state));
+    } else {
+      await api('/api/reveal', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(exportRequest(state)),
+      });
+      toast('已打开本地文件夹');
+    }
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    busy(false);
   }
 }
 
@@ -501,13 +569,15 @@ function renderReport(rep) {
   $('#reportKv').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
 
   $('#reportChecks').innerHTML = rep.checks.map((c) => {
-    const cls = c.status === 'passed' ? 'ok' : (c.status === 'pending' ? 'pend' : 'bad');
-    const label = { passed: '本区域未发现残留', pending: '待确认', failed: '未通过' }[c.status] || c.status;
+    const cls = c.status === 'passed' ? 'ok' : (c.status === 'not_applicable' ? 'pend' : 'bad');
+    const label = { passed: '本区域未发现残留', not_applicable: '需人工确认',
+      failed: '未通过', not_run: '未执行' }[c.status] || '待确认';
     const method = {
       a_qr_probe: '二维码复检',
       a_ocr_probe: '文字复检',
       a_face_probe: '人脸复检',
       solid_black_region: '整块复核',
+      solid_black_region_structural_only: '仅检查了遮盖结构',
       semantic_verifier_pending: '语义待确认',
     }[c.method] || c.method;
     const region = esc((c.region_id || '').replace('redact:', ''));
@@ -525,28 +595,19 @@ function renderReport(rep) {
       + '如果图上确实有码，请用「手动补框」盖住它。</div>';
   }
 
-  // 报告与图片都落在 work/outputs/run-xxxx/ 下：给出下载与定位，别让用户去猜路径
-  const reports = rep.reports || {};
-  const actions = $('#reportActions');
-  if (reports.txt) {
-    actions.hidden = false;
-    $('#dlImage').href = rep.output_url;
-    $('#dlImage').download = rep.export.name;
-    $('#dlTxt').href = reports.txt;
-    $('#dlJson').href = reports.json || '#';
-    $('#btnReveal').onclick = async () => {
-      try {
-        const res = await api('/api/reveal', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ analysis_id: rep.analysis_id }),
-        });
-        toast(`已打开：${res.folder}`);
-      } catch (err) { toast(err.message, true); }
-    };
-  } else {
-    actions.hidden = true;
-  }
+  const mode = rep.delivery?.mode || 'blocked';
+  const message = {ready: '可保存副本。分享前请检查整张图片。',
+    confirm: '请核对预览，确认后方可保存。',
+    blocked: '暂停交付。可下载诊断报告。'};
+  $('#delivery').className = 'delivery ' + mode;
+  $('#delivery').textContent = [message[mode], ...(rep.delivery?.reasons || [])].join(' ');
+  $('#reportActions').hidden = !rep.reports;
+  $('#dlImage').hidden = $('#btnReveal').hidden = !canApprove(rep);
+  $('#dlImage').textContent = mode === 'confirm' ? '确认并保存副本' : '保存脱敏图';
+  $('#dlImage').onclick = () => deliver(rep, 'image');
+  $('#btnReveal').onclick = () => deliver(rep, 'folder');
+  $('#dlTxt').onclick = () => deliver(rep, 'txt');
+  $('#dlJson').onclick = () => deliver(rep, 'json');
 
   $('#reportExport').innerHTML = `
     导出文件 <code>${esc(rep.export.name.slice(0, 18))}…</code><br>
@@ -561,13 +622,11 @@ function showAfter(rep) {
   $('#afterImg').src = rep.output_url;
 
   const redact = rep.plan_items;
-  const missQr = (rep.undecoded_qr || []).length;
   const hasQr = state.detections.some((d) => d.kind === 'qr');
   const cap = $('#afterCap');
-  if (missQr) {
+  if (rep.delivery.mode === 'confirm') {
     cap.className = 'after-cap warn';
-    cap.innerHTML = `<b>注意</b> 有 ${missQr} 处二维码形状的区域没有被盖住`
-      + `（需人工确认）。请切到「检测」用「手动补框」补上。`;
+    cap.textContent = '复核预览（最长边 1600 像素） · ' + rep.delivery.reasons.join('，') + '。请检查整图。';
   } else if (!hasQr) {
     // 没有检出码 ≠ 图上没有码。拍屏幕的码解不出，检测器不会报，
     // 这时写"已遮盖 N 处"会给人"全干净了"的错觉，必须把这句话补上。
@@ -584,7 +643,7 @@ function showCompare(outputUrl) {
   const stage = $('#cmpStage');
   stage.style.aspectRatio = `${state.width} / ${state.height}`;
   stage.style.maxWidth = `calc(68vh * ${state.width} / ${state.height})`;
-  $('#cmpBefore').src = `/api/source-image?source=${encodeURIComponent(state.sourceId)}`;
+  $('#cmpBefore').src = state.info.image_url;
   $('#cmpAfter').src = `${outputUrl}`;
   $('#cmpRange').value = 50;
   applyClip(50);
@@ -598,7 +657,7 @@ function applyClip(percent) {
 /* ---------------- 视图切换 ---------------- */
 
 function setView(view) {
-  if (!state.result && view !== 'detect') view = 'detect';
+  if (view !== 'detect' && !canApprove(state.result)) view = 'detect';
   state.view = view;
   updateManualTools();
   document.querySelectorAll('.tab[data-view]').forEach((t) => t.classList.toggle('active', t.dataset.view === view));
@@ -616,6 +675,7 @@ async function uploadFiles(files) {
     toast('每次最多 8 张，每张不超过 40 MB', true);
     return;
   }
+  if (state.analysisId && !await releaseCurrent()) return;
   if (files.length > 1) {
     batch = files.map(file => ({ ...newReview(), file, title: file.name }));
     await openReview(batch[0]);
@@ -628,9 +688,14 @@ async function uploadFiles(files) {
 
 /* ---------------- 初始化 ---------------- */
 
+async function releaseCurrent() {
+  if (state.result && !confirm('更换图片将清除上一张的本机临时文件。已保存需要的副本和报告？')) return false;
+  return clearReviews([state.analysisId], true);
+}
+
 // Once cleanup starts, some previews may no longer exist. Keep only failed
 // IDs in the retry action and never leave the page until every removal succeeds.
-async function clearReviews(ids) {
+async function clearReviews(ids, replacing = false) {
   if (state.working) return;
   const retry = $('#retryCleanup');
   retry.disabled = true;
@@ -653,8 +718,11 @@ async function clearReviews(ids) {
     retry.disabled = false;
   }
   if (!pending.length) {
-    location.replace(location.pathname);
-    return;
+    if (!replacing) {
+      try { sessionStorage.setItem('cleanupComplete', '1'); } catch { /* Optional notice. */ }
+      location.replace(location.pathname);
+    }
+    return true;
   }
   $('main').hidden = true;
   $('#cleanupRetry').hidden = false;
@@ -662,6 +730,7 @@ async function clearReviews(ids) {
     `还有 ${pending.length} 条记录未确认清除。请关闭占用文件的程序，检查本地服务后重试。请勿刷新页面。`;
   retry.onclick = () => clearReviews(pending);
   retry.focus();
+  return false;
 }
 
 function cleanup() {
@@ -671,6 +740,12 @@ function cleanup() {
 }
 
 function init() {
+  try {
+    if (sessionStorage.getItem('cleanupComplete')) {
+      sessionStorage.removeItem('cleanupComplete');
+      toast('本次临时记录已清除，另存的文件不受影响');
+    }
+  } catch { /* Browsers may disable session storage. */ }
   $('#cleanup').onclick = cleanup;
   setupBatch();
   $('#zoomIn').onclick = () => zoomTo(state.zoom + 0.5);

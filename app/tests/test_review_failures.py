@@ -18,6 +18,7 @@ class ReviewFailures(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.session = service.Session(max_analyses=1)
         self.enterContext(patch.object(service, "SESSION", self.session))
+        self.enterContext(patch.object(service, "_EXIFTOOL", Path("mock-tool")))
         self.enterContext(patch.object(service, "UPLOADS", root / "uploads"))
         self.enterContext(patch.object(service, "OUTPUTS", root / "outputs"))
         service.UPLOADS.mkdir()
@@ -52,11 +53,17 @@ class ReviewFailures(unittest.TestCase):
                     source_format="JPEG", pixel_mean_abs_diff=1,
                 ),
                 verification={
-                    "disposal_state": initial, "checks": [], "residuals": list(residuals),
+                    "image_id": "i", "plan_revision": 1,
+                    "disposal_state": initial, "residuals": list(residuals),
+                    "checks": [{"region_id": r["id"], "status": "passed"} for r in regions],
                 },
-                full_recheck={"unplanned": unplanned, "warnings": []},
+                full_recheck={"image_id": "i", "unplanned": list(unplanned), "warnings": [],
+                              "detections": list(unplanned), "unplanned_count": len(unplanned),
+                              "retained_count": 0},
             )
 
+        if plan_items is None and initial != "not_applicable":
+            plan_items = [[1, 1, 4, 4]]
         regions = (
             [
                 {"id": f"redact:{i}", "finding_id": None, "bbox": bbox, "method": "solid"}
@@ -88,7 +95,8 @@ class ReviewFailures(unittest.TestCase):
             "passed": "本次计划中待处理区域未发现残留", "not_applicable": "无需处置",
         }
         self.assertIn("处置状态：" + label[expected], text)
-        items = [{"analysis_id": "one", "revision": 1, "sha256": digest}]
+        items = [{"analysis_id": "one", "revision": 1, "sha256": digest,
+                  "export_id": result["export_id"], "confirmed": True}]
         if expected in {"passed", "not_applicable"}:
             service.write_batch_zip(items, BytesIO())
         else:
@@ -201,9 +209,11 @@ class ReviewFailures(unittest.TestCase):
                         source_format="PNG", pixel_mean_abs_diff=0,
                     ),
                     verification={
+                        "image_id": "i", "plan_revision": args[1]["revision"],
                         "disposal_state": initial, "checks": [], "residuals": residuals,
                     },
-                    full_recheck={"unplanned": [], "warnings": []},
+                    full_recheck={"image_id": "i", "unplanned": [], "warnings": [],
+                                  "detections": [], "unplanned_count": 0, "retained_count": 0},
                 )
 
             with (
@@ -227,7 +237,8 @@ class ReviewFailures(unittest.TestCase):
             self.session.report("txt", "one").read_text(encoding="utf-8"),
         )
         service.write_batch_zip(
-            [{"analysis_id": "one", "revision": 1, "sha256": digest}], BytesIO()
+            [{"analysis_id": "one", "revision": 1, "sha256": digest,
+              "export_id": result["export_id"], "confirmed": True}], BytesIO()
         )
 
         # Without a retain Decision, the same real QR shape must fail and block ZIP.
@@ -237,7 +248,8 @@ class ReviewFailures(unittest.TestCase):
         self.assertEqual(result["disposal_state"], "failed")
         with self.assertRaises(ValueError):
             service.write_batch_zip(
-                [{"analysis_id": "one", "revision": 1, "sha256": digest}], BytesIO()
+                [{"analysis_id": "one", "revision": result["plan_revision"], "sha256": digest,
+                  "export_id": result["export_id"], "confirmed": True}], BytesIO()
             )
 
     def assert_retry_succeeds(self):
@@ -255,7 +267,14 @@ class ReviewFailures(unittest.TestCase):
         self.assert_retry_succeeds()
 
     def test_retry_upload_after_output_already_removed(self):
-        with patch.object(Path, "unlink", side_effect=PermissionError):
+        unlink = Path.unlink
+
+        def fail_upload(path, **kwargs):
+            if path == self.source:
+                raise PermissionError
+            unlink(path, **kwargs)
+
+        with patch.object(Path, "unlink", fail_upload):
             self.assertFalse(service.cleanup_analysis("one")["cleared"])
         self.assertFalse(self.output.parent.exists())
         self.assertTrue(self.source.exists())

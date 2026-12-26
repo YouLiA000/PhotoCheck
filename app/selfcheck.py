@@ -53,6 +53,8 @@ def check_runtime(service) -> None:
 
 def check_report(report, image_id, selected) -> None:
     require(report["disposal_state"] == "passed" and report["plan_revision"] == 1
+            and report.get("region_state") == "passed"
+            and report.get("delivery") == {"mode": "ready", "reasons": []}
             and report["exiftool"] is True and report["warnings"] == []
             and report["residuals"] == [] and report["undecoded_qr"] == []
             and report.get("qr_probe_status") == "completed",
@@ -107,8 +109,8 @@ def check_sample(service, name: str) -> None:
         saved = json.loads(service.report_file("json", key).read_text(encoding="utf-8"))
         fields = ("export", "plan_revision", "plan_regions", "plan_items", "decisions",
                   "disposal_state", "checks", "residuals", "full_recheck", "warnings",
-                  "undecoded_qr", "exiftool")
-        require(not {"analysis_id", "output_path", "output_url", "reports"}.intersection(saved)
+                  "undecoded_qr", "exiftool", "region_state", "delivery")
+        require(not {"analysis_id", "output_path", "output_url", "reports", "export_id"}.intersection(saved)
                 and all(saved[k] == report[k] for k in fields)
                 and saved.get("qr_probe_status") == report.get("qr_probe_status")
                 and saved["image"]["image_id"] == detected["image_id"]

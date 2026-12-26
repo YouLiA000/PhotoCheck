@@ -29,9 +29,18 @@ class BatchExportTests(unittest.TestCase):
                 "qr_probe_status": "completed", "undecoded_qr": [],
                 "export": {"sha256": digest}, "plan_revision": 3, "disposal_state": "passed",
             }), encoding="utf-8")
-            session.outputs[key] = output
-            session.reports[key] = {"json": report}
-            self.items.append({"analysis_id": key, "revision": 3, "sha256": digest})
+            text = self.root / f"{key}.txt"
+            text.write_bytes(b"txt")
+            session.add(service.Analysis(key, "sample:test", output, {}, (), {}, ()))
+            session.accept_revision(key, 3, "test")
+            session.set_output(key, output)
+            snapshot = service.delivery.Export.capture(
+                {"plan_revision": 3, "delivery": {"mode": "ready"}, "export": {"sha256": digest}},
+                output, {"json": report, "txt": text},
+            )
+            session.publish(key, snapshot)
+            self.items.append({"analysis_id": key, "revision": 3, "sha256": digest,
+                               "export_id": snapshot.id})
 
     def test_only_selected_outputs_in_review_order(self):
         data = BytesIO()

@@ -39,7 +39,8 @@ class ProcessConcurrencyTests(unittest.TestCase):
                         connection.request(
                             "POST",
                             "/api/process",
-                            body=json.dumps({"source_id": "sample:one", "revision": 7}),
+                            body=json.dumps({"source_id": "sample:one", "analysis_id": "one",
+                                             "selected_ids": [], "revision": 7}),
                             headers={"Content-Type": "application/json"},
                         )
                         first_status.append(connection.getresponse().status)

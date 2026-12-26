@@ -32,7 +32,8 @@ for (const change of ['revision', 'analysisId']) {
 
 test('batch edits revoke only the changed export and keep UI details out of the request', () => {
   const context = vm.createContext({
-    document: {addEventListener() {}, querySelector() { return {}; }},
+    document: {addEventListener() {}, querySelector() { return {removeAttribute() {}}; }},
+    fetch: async () => ({ok: true, text: async () => '{}'}),
   });
   vm.runInContext(source, context);
   vm.runInContext(readFileSync(join(__dirname, '../web/batch.js'), 'utf8'), context);
@@ -40,14 +41,15 @@ test('batch edits revoke only the changed export and keep UI details out of the 
     renderBatch = drawOverlay = updateHint = reviewNote = setView = toast = () => {};
     batch = ['a', 'b'].map(analysisId => ({
       ...newReview(), analysisId, detected: true, approved: true, title: 'private.jpg',
-      result: {export: {sha256: 'digest'}, disposal_state: 'passed', qr_probe_status: 'completed', undecoded_qr: []},
+      result: {export: {sha256: 'digest'}, export_id: 'current', delivery: {mode:'ready'}},
     }));
     state = batch[0];
     state.manual.push({bbox: [1, 2, 3, 4]});
     bumpRevision('edit');
     JSON.stringify(approvedExports());
   `, context);
-  assert.deepEqual(JSON.parse(request), [{analysis_id: 'b', revision: 1, sha256: 'digest'}]);
+  assert.deepEqual(JSON.parse(request), [{analysis_id: 'b', revision: 1, sha256: 'digest',
+    export_id: 'current', confirmed: true}]);
   assert.equal(vm.runInContext('batch[1].manual.length', context), 0);
 });
 
@@ -85,20 +87,24 @@ test('undo/redo restores boxes, advances revisions and drops redo after new edit
 });
 
 test('blocked QR reviews cannot be approved or sent to the ZIP endpoint', () => {
-  const context = vm.createContext({});
+  const context = vm.createContext({document: {addEventListener() {}}});
+  vm.runInContext(source, context);
   vm.runInContext(readFileSync(join(__dirname, '../web/batch.js'), 'utf8'), context);
-  const base = {disposal_state: 'passed', qr_probe_status: 'completed', undecoded_qr: []};
+  const base = {export_id: 'current', delivery: {mode: 'blocked'},
+    disposal_state: 'passed', qr_probe_status: 'completed', undecoded_qr: []};
   for (const change of [
     {qr_probe_status: 'failed'}, {qr_probe_status: 'skipped'},
     {undecoded_qr: [[1, 2, 3, 4]]}, {disposal_state: 'failed'},
     {full_recheck: {unplanned: [{kind: 'qr'}]}},
   ]) {
-    context.batch = [{approved: true, result: {...base, ...change}}];
-    assert.equal(context.canApprove(context.batch[0].result), false);
+    context.item = {approved: true, result: {...base, ...change}};
+    vm.runInContext('batch = [item]', context);
+    assert.equal(context.canApprove(context.item.result), false);
     assert.equal(context.approvedExports().length, 0);
   }
-  assert.equal(context.canApprove({...base, disposal_state: 'pending'}), true);
-  assert.equal(context.canApprove({...base, disposal_state: 'not_applicable'}), true);
+  assert.equal(context.canApprove({...base, delivery: null}), false);
+  assert.equal(context.canApprove({...base, delivery: {mode:'confirm'}, disposal_state: 'pending'}), true);
+  assert.equal(context.canApprove({...base, delivery: {mode:'ready'}, disposal_state: 'not_applicable'}), true);
 });
 
 test('cleanup stays on page and retries only outstanding records', async () => {
@@ -126,4 +132,91 @@ test('cleanup stays on page and retries only outstanding records', async () => {
   await elements['#retryCleanup'].onclick();
   assert.deepEqual(calls, ['a', 'b', 'c', 'b', 'c']);
   assert.equal(redirects, 1);
+});
+
+function reviewContext() {
+  const elements = {};
+  const calls = [];
+  const context = vm.createContext({
+    document: {addEventListener() {}, querySelector(id) {
+      return elements[id] ??= {focus() {}, removeAttribute() {}};
+    }},
+    confirm: () => false,
+  });
+  vm.runInContext(source, context);
+  vm.runInContext(readFileSync(join(__dirname, '../web/batch.js'), 'utf8'), context);
+  const item = vm.runInContext(`
+    busy = on => {state.working = on};
+    renderBatch = setView = toast = () => {};
+    state.analysisId = 'one';
+    state.result = {
+      analysis_id: 'one', export_id: 'old', export: {sha256: 'hash', name: 'copy.jpg'},
+      delivery: {mode: 'confirm', reasons: ['review']},
+    };
+    state;
+  `, context);
+  context.downloadFile = async (route, name, body) => calls.push([route, body]);
+  context.api = async (route, options) => calls.push([route, JSON.parse(options.body)]);
+  return {context, item, calls, elements};
+}
+
+test('cancelled confirmation blocks saving, opening and batch selection', async () => {
+  const {context, item, calls} = reviewContext();
+  await context.deliver(item.result, 'image');
+  await context.deliver(item.result, 'folder');
+  context.toggleApproval();
+  assert.equal(item.approved, false);
+  assert.equal(calls.length, 0);
+  context.confirm = () => true;
+  await context.deliver(item.result, 'image');
+  await context.deliver(item.result, 'folder');
+  context.toggleApproval();
+  assert.equal(item.approved, true);
+  assert.deepEqual(calls.map(([route]) => route), ['/api/download', '/api/reveal']);
+  for (const [, body] of calls) {
+    assert.deepEqual(JSON.parse(JSON.stringify(body)), {
+      analysis_id: 'one', revision: 1, sha256: 'hash', export_id: 'old', confirmed: true,
+    });
+  }
+});
+
+test('editing revokes the exact result and ignores late clicks from its buttons', async () => {
+  const {context, item, calls, elements} = reviewContext();
+  const old = item.result;
+  context.confirm = () => true;
+  context.invalidateResult('change');
+  item.result = {...old, export_id: 'new'};
+  await context.deliver(old, 'image');
+  await context.deliver(old, 'json');
+  assert.deepEqual(calls, [['/api/revoke', {analysis_id: 'one', export_id: 'old'}]]);
+  assert.equal(elements['#report'].hidden, true);
+  assert.equal(elements['#tabs'].hidden, true);
+});
+
+test('restoring a blocked result only exposes diagnostic reports', async () => {
+  const {context, item, elements, calls} = reviewContext();
+  Object.assign(item.result, {
+    checks: [], decisions: {}, reports: {json: '/versioned'}, disposal_state: 'failed',
+    delivery: {mode: 'blocked', reasons: ['check']}, output_url: '/invalid',
+  });
+  context.renderReport(item.result);
+  context.presentOutput(item.result);
+  for (const id of ['#tabs', '#dlImage', '#btnReveal']) assert.equal(elements[id].hidden, true);
+  assert.equal(elements['#reportActions'].hidden, false);
+  await elements['#dlImage'].onclick();
+  await elements['#dlJson'].onclick();
+  assert.deepEqual(calls.map(c => c[0]), ['/versioned']);
+});
+
+test('replacing an image stops on cancellation or failed cleanup', async () => {
+  const {context, calls, elements} = reviewContext();
+  assert.equal(await context.releaseCurrent(), false);
+  assert.deepEqual(calls, []);
+  context.confirm = () => true;
+  context.api = async () => ({cleared: false});
+  assert.equal(await context.releaseCurrent(), false);
+  assert.equal(elements['#cleanupRetry'].hidden, false);
+  assert.equal(elements.main.hidden, true);
+  context.api = async () => ({already_cleared: true});
+  assert.equal(await context.releaseCurrent(), true);
 });

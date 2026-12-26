@@ -63,6 +63,7 @@ class AdjacentQrDecisions(unittest.TestCase):
                 result = service.process(source_id, selected, analysis_id=analysis_id)
                 recheck = result["full_recheck"]
                 self.assertEqual(result["disposal_state"], expected_state)
+                self.assertEqual(result["delivery"]["mode"], "confirm" if retained_count else "ready")
                 self.assertEqual(result["decisions"], decisions)
                 self.assertEqual(result["plan_items"], item_count)
                 self.assertEqual(result["qr_probe_status"], "completed")
@@ -86,6 +87,8 @@ class AdjacentQrDecisions(unittest.TestCase):
                 service.write_batch_zip(
                     [{
                         "analysis_id": analysis_id,
+                        "export_id": result["export_id"],
+                        "confirmed": True,
                         "revision": result["plan_revision"],
                         "sha256": result["export"]["sha256"],
                     }],
@@ -144,9 +147,10 @@ class AdjacentQrDecisions(unittest.TestCase):
         report = json.loads(session.report("json", analysis_id).read_text(encoding="utf-8"))
         report["qr_probe_status"] = status
         report["undecoded_qr"] = boxes
-        report["disposal_state"] = service._finalize_verification(
-            report, report["full_recheck"], status, boxes
-        )["disposal_state"]
+        report.update(service.delivery.decide(report, detected["image_id"], {
+            "image_id": detected["image_id"], "plan_revision": result["plan_revision"],
+        }))
+        self.assertEqual(report["delivery"]["mode"], "blocked")
         self.assertEqual(report["disposal_state"], "failed")
         session.report("json", analysis_id).write_text(
             json.dumps(report, ensure_ascii=False), encoding="utf-8"
@@ -155,6 +159,8 @@ class AdjacentQrDecisions(unittest.TestCase):
             service.write_batch_zip(
                 [{
                     "analysis_id": analysis_id,
+                    "export_id": result["export_id"],
+                    "confirmed": True,
                     "revision": result["plan_revision"],
                     "sha256": result["export"]["sha256"],
                 }],
