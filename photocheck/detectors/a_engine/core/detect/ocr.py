@@ -178,6 +178,18 @@ def _dedupe(blocks: list[TextBlock], iou_thr: float) -> list[TextBlock]:
     return kept
 
 
+def _separate_identifiers(left: str, right: str) -> bool:
+    """Joining two complete numbers would erase their boundary during normalization."""
+    if len(left) < 11 or len(right) < 11:
+        return False
+    # entities imports TextBlock from this module. Reuse its phone and ID rules
+    # at merge time so grouped digits and full-width characters behave alike.
+    from .entities import find_entities
+
+    return (any(hit.end == len(left) - 1 for hit in find_entities(left))
+            and any(hit.start == 0 for hit in find_entities(right)))
+
+
 def _merge_same_line(blocks: list[TextBlock], cfg: OcrConfig) -> list[TextBlock]:
     """Merge fragments that belong to the same line.
 
@@ -210,7 +222,7 @@ def _merge_same_line(blocks: list[TextBlock], cfg: OcrConfig) -> list[TextBlock]
         for nxt in line[1:]:
             gap = nxt.bbox[0] - (cur.bbox[0] + cur.bbox[2])
             char_w = cur.bbox[2] / max(1, len(cur.text))
-            if gap <= cfg.line_gap_ratio * char_w:
+            if gap <= cfg.line_gap_ratio * char_w and not _separate_identifiers(cur.text, nxt.text):
                 joined = _join_text(cur.text, nxt.text)
                 parts = cur.parts or ((0, len(cur.text), cur.bbox),)
                 cur = TextBlock(

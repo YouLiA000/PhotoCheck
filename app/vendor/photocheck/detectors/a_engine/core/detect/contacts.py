@@ -54,11 +54,13 @@ def candidate(i: int, lines: list[str], blocks: Sequence[TextBlock], neighbor: i
     phones = [e for e in find_entities(line) if e.subtype == "phone"]
     if len(phones) == 1:
         hit = phones[0]
-        prefix = line[:hit.start].strip(" ,，|")
+        before = line[:hit.start].lstrip(" ,，|")
+        prefix_start = hit.start - len(before)
+        prefix = before.rstrip(" ,，|")
         if _NAME.fullmatch(prefix) and not _NON_NAME.search(prefix):
-            yield first, first + len(prefix), "contact_name"
+            yield prefix_start, prefix_start + len(prefix), "contact_name"
         elif _address(prefix):
-            yield first, first + len(prefix), "postal_address"
+            yield prefix_start, prefix_start + len(prefix), "postal_address"
         start = hit.end + 1
         rest = line[start:].lstrip(" ,，|")
         if _address(rest):
