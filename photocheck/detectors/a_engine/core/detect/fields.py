@@ -137,6 +137,13 @@ def _printed_code(block: TextBlock, line: str, hit: QRHit) -> tuple[int, int] | 
     return None
 
 
+def _is_standalone_identifier(line: str) -> bool:
+    """Only a full phone or ID match can replace a repeated number's entire box."""
+    value = line.strip(" ")
+    # EntityMatch.end is inclusive and refers to the original, possibly grouped text.
+    return any(hit.start == 0 and hit.end == len(value) - 1 for hit in find_entities(value))
+
+
 def detect_fields(blocks: Sequence[TextBlock], image_id: str, codes: Sequence[QRHit]):
     """Return safe records and occupied half-open spans for the legacy recognizer."""
     lines = [b.text.translate(_WIDTH) for b in blocks]
@@ -243,9 +250,9 @@ def detect_fields(blocks: Sequence[TextBlock], image_id: str, codes: Sequence[QR
             # Only an isolated, unambiguous copy. A separately printed
             # barcode number already has its own, stronger evidence.
             matches = numbers.get(line.replace(" ", ""))
-            # A standalone phone or ID already has independent evidence.
-            # A weak copy must not turn off its default selection.
-            if matches and len(matches) == 1 and not find_entities(line):
+            # Keep standalone phones and IDs selected by default. An embedded
+            # match would leave the prefix or suffix outside the redaction.
+            if matches and len(matches) == 1 and not _is_standalone_identifier(line):
                 kind = next(iter(matches))
                 if not any(d.subtype == kind and iou(blocks[i].bbox, d.bbox) >= 0.75 for d in found):
                     add(i, 0, len(line), kind, "repeat", True)
