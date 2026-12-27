@@ -743,6 +743,7 @@ def _find_uncovered_qr_like(
     *,
     detections: Iterable[Mapping[str, Any]] = (),
     decisions: Iterable[Mapping[str, Any]] = (),
+    text_candidates: list[list[int]] | None = None,
 ) -> tuple[str, list[list[int]]]:
     """独立检查码形。探测失败不能当成没有发现二维码；主动保留的码区不算残留。"""
     try:
@@ -788,6 +789,18 @@ def _find_uncovered_qr_like(
             continue
         if _matches_one_retained_qr(box, retained, matched):
             continue
+        if text_candidates is not None:
+            from photocheck.detectors.a_engine.core.detect.qr_evidence import separated_text_rows
+
+            try:
+                if separated_text_rows(image, box):
+                    payload, _ = detector.decode(image, quad.astype(np.float32).reshape(1, 4, 2))
+                    if payload == "":
+                        text_candidates.append(box)
+                        continue
+            except (ValueError, cv2.error, UnicodeError):
+                # A failed disambiguation cannot relax the existing block.
+                pass
         found.append(box)
     return "completed", found
 
@@ -900,8 +913,9 @@ def _complete_export(analysis, plan, decisions, detections, result, output, star
         digest = hashlib.file_digest(handle, "sha256").hexdigest()
     if digest != result.export.output_sha256:
         raise ValueError(delivery.CHANGED)
+    text_candidates = []
     qr_status, qr_boxes = _find_uncovered_qr_like(
-        output, plan, detections=detections, decisions=decisions
+        output, plan, detections=detections, decisions=decisions, text_candidates=text_candidates
     )
     verification = result.verification or {}
     verified = (_EXIFTOOL is not None
@@ -921,6 +935,7 @@ def _complete_export(analysis, plan, decisions, detections, result, output, star
         "full_recheck": _review_decoded_qr(result.full_recheck, detections, decisions),
         "qr_probe_status": qr_status,
         "undecoded_qr": qr_boxes,
+        "qr_text_candidates": text_candidates,
         "export": {
             "name": output.name,
             "sha256": result.export.output_sha256,
@@ -975,7 +990,7 @@ def _write_reports(out_dir: Path, report: dict[str, Any], descriptor: dict[str, 
     fields = (
         "disposal_state", "checks", "residuals", "full_recheck", "export",
         "plan_items", "plan_regions", "decisions", "manual_regions", "plan_revision",
-        "elapsed_ms", "warnings", "qr_probe_status", "undecoded_qr", "exiftool",
+        "elapsed_ms", "warnings", "qr_probe_status", "undecoded_qr", "qr_text_candidates", "exiftool",
         "region_state", "delivery", "metadata", "fields",
     )
     payload = {key: report[key] for key in fields if key in report}
@@ -1050,6 +1065,8 @@ def _write_reports(out_dir: Path, report: dict[str, Any], descriptor: dict[str, 
         lines.append("  二维码形状检查未完成，请人工检查整图。")
     if payload.get("warnings"):
         lines.append(f"  检测器有 {len(payload['warnings'])} 条提示，请人工复核。")
+    for box in payload.get("qr_text_candidates", []):
+        lines.append(f"  疑似多行文字，需人工核对是否含二维码　位置 {box}")
     if payload.get("undecoded_qr"):
         lines.append(f"  ⚠ 有 {len(payload['undecoded_qr'])} 处二维码形状未被遮盖（需人工确认）")
     lines += [

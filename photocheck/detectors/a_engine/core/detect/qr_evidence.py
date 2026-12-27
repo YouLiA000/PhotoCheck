@@ -47,6 +47,7 @@ __all__ = [
     "find_finder_patterns",
     "count_finder_patterns",
     "has_qr_evidence",
+    "separated_text_rows",
 ]
 
 
@@ -257,6 +258,46 @@ def has_qr_evidence(
         gray = gray[y : y + h, x : x + w]
     patterns = find_finder_patterns(gray, tol=tol)
     return _arrangement_ok(patterns, min_finders)
+
+
+def separated_text_rows(gray, bbox: BBox) -> bool:
+    """Positive evidence of several separate lines, never just a missing decode.
+
+    A candidate may be reviewed only when at least four wide, thin ink
+    bands are separated by substantial full-width whitespace. Even a single
+    verified finder in the expanded crop vetoes this classification.
+    """
+    import numpy as np
+
+    x, y, w, h = bbox
+    height, width = gray.shape[:2]
+    if min(w, h) < 110 or x < 0 or y < 0 or x + w > width or y + h > height:
+        return False
+    region = gray[y:y+h, x:x+w]
+    if np.median(region) < 180 or int(region.max()) - int(region.min()) < 80:
+        return False
+    ink = _bilevel(region)
+    if not 0.035 <= ink.mean() <= 0.26:
+        return False
+    # Require horizontal whitespace spanning the entire box. A blank,
+    # isolated logo, damaged square or QR grid is not a text layout.
+    starts, ends = _run_bounds(ink.any(axis=1))
+    gaps = [(a, b) for a, b in zip(starts, ends)
+            if a > 0 and b < h and b - a >= 0.07 * h and not ink[a].any()]
+    if len(gaps) < 3:
+        return False
+    top = 0
+    for bottom, next_top in [*gaps, (h, h)]:
+        band = ink[top:bottom]
+        rows = np.flatnonzero(band.any(axis=1))
+        if not len(rows) or not 0.045 * h <= rows[-1] - rows[0] + 1 <= 0.23 * h:
+            return False
+        if (band.any(axis=0).mean() < 0.38
+                or band[rows[0]:rows[-1] + 1].mean() > 0.38):
+            return False
+        top = next_top
+    pad = max(w, h) // 8
+    return not find_finder_patterns(gray[max(0, y-pad):y+h+pad, max(0, x-pad):x+w+pad])
 
 
 def describe(patterns: Iterable[FinderPattern]) -> str:

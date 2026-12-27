@@ -342,6 +342,8 @@ function reviewNote() {
   } else if (rep?.full_recheck?.unplanned_count) {
     notes.push('整图重扫发现计划外项目，请复核。');
   }
+  const textCount = rep?.qr_text_candidates?.length || 0;
+  if (textCount) notes.push(`检测图中有 ${textCount} 处紫色虚线区域像多行文字。请放大核对，有二维码时手动补框。`);
   const n = rep?.undecoded_qr?.length || 0;
   if (n) notes.push(`橙色虚线标出了 ${n} 处可能未遮盖的二维码，请确认。`);
   $('#coverQr').hidden = !n;
@@ -412,6 +414,9 @@ function drawOverlay() {
     const color = on ? riskColor(d.risk) : '#aab1bd';
     addBox(d.bbox, color, !on, on ? subtypeLabel(d) : '');
   });
+  for (const bbox of state.result?.qr_text_candidates || []) {
+    addBox(bbox, '#7e22ce', true, '请核对码区').style.pointerEvents = 'none';
+  }
   for (const bbox of state.result?.undecoded_qr || []) {
     addBox(bbox, '#ea580c', true, '疑似二维码').style.pointerEvents = 'none';
   }
@@ -469,7 +474,7 @@ function metadataComparison(metadata) {
     rows.join('') + '</tbody></table><p>' + status + '</p>';
 }
 
-const manualItems = ['无标签姓名', '换行地址和门牌', '手写内容', '屏幕边缘', '模糊小字', '码区与印刷号码'];
+const manualItems = ['无标签姓名', '换行地址和门牌', '手写签名、印章和批注', '屏幕边缘', '模糊小字', '码区与印刷号码'];
 
 function renderChecklist() {
   const list = $('#manualChecklist');
@@ -497,6 +502,11 @@ function evidenceLabel(item) {
   if (item.subtype === 'license_plate') return '文字识别 · 车牌格式';
   if (item.subtype === 'password' && item.needs_review) return '文字识别 · 请核对密码边界';
   if (item.basis === 'repeat') return '文字识别 · 与同页编号相同，请核对';
+  if (item.basis === 'format' && item.needs_review && item.subtype !== 'email') {
+    if (item.subtype === 'contact_name') return '文字识别 · 靠近手机号或与同页姓名相同';
+    if (item.subtype === 'postal_address') return '文字识别 · 疑似收件地址，请核对';
+    return '文字识别 · 与同页编号相同，请核对';
+  }
   const reasons = {label: '字段标签与内容', format: '邮箱格式', checksum: '号码校验位相符',
     barcode: '与上方条码内容一致', continuation: '上方地址的续行'};
   if (item.basis && reasons[item.basis]) return '文字识别 · ' + reasons[item.basis];

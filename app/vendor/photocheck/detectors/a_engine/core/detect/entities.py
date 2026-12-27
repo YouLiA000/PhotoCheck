@@ -47,6 +47,7 @@ except ModuleNotFoundError:
 from ..config import DEFAULT_CONFIG, OcrConfig
 from ..contract import BBox, Detection
 from ..secret_store import SecretStore
+from ._imgutil import union
 from .ocr import TextBlock
 
 __all__ = [
@@ -191,11 +192,18 @@ def find_entities(text: str) -> list[EntityMatch]:
 def _slice_box(block: TextBlock, start: int, end: int, *, weighted: bool = False) -> BBox:
     """Convert a character span inside a block into a pixel box.
 
-    OCR only returns the whole line box, so the span is split proportionally by
-    character count (equal-width assumption). Good enough for Chinese forms and
-    document numbers; the residual error is absorbed by K-08's padding
-    (4px base + 3% of the short side).
+    Prefer real fragment edges over a uniform character-width estimate,
+    especially for labels and values recognised at different font sizes.
     """
+    if block.parts:
+        bounds = None
+        for a, b, box in block.parts:
+            if a <= end and start < b:
+                part = TextBlock(block.text[a:b], box, block.score)
+                crop = _slice_box(part, max(0, start - a), min(b - 1, end) - a, weighted=weighted)
+                bounds = crop if bounds is None else union(bounds, crop)
+        if bounds is not None:
+            return bounds
     x, y, w, h = block.bbox
     n = max(1, len(block.text))
     start = max(0, min(start, n - 1))
@@ -263,11 +271,14 @@ def blocks_to_detections(
         # the same value in the SAME block is an OCR artefact, while the same
         # value in two different blocks is two real places on the page (both
         # must stay, that is not a duplicate).
-        seen_in_block: set[tuple[str, str]] = set()
+        # Separate OCR cells are physical copies even if same-line merging
+        # placed them in one block. Keep the original single-cell guard.
+        seen_in_block: set[tuple[str, str, int]] = set()
         for ent in find_entities(block.text):
             if occupied and any(ent.start >= s and ent.end < e for s, e in occupied.get(index, ())):
                 continue
-            key = (ent.subtype, ent.value)
+            cell = next((a for a, b, _ in block.parts if a <= ent.start < b), 0)
+            key = (ent.subtype, ent.value, cell)
             if key in seen_in_block:
                 continue
             seen_in_block.add(key)
@@ -291,7 +302,7 @@ def blocks_to_detections(
                     image_id=image_id,
                     kind="text",
                     subtype=ent.subtype,
-                    bbox=_slice_box(block, ent.start, ent.end),
+                    bbox=_slice_box(block, ent.start, ent.end, weighted=ent.end < len(block.text) - 1),
                     detector_score=round(float(block.score), 4),
                     risk=risk,
                     details=details,

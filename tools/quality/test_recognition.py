@@ -1,0 +1,95 @@
+"""Optional real OCR checks on generated pages. No photos, exports or OCR dumps kept."""
+
+from io import BytesIO
+
+import numpy as np
+import pytest
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+from app import service
+from app.tests.test_care_export import FONT
+from app.tests.test_recognition_accuracy import ID, PHONE
+from photocheck.detectors.a_engine.core.detect.pipeline import analyze
+from photocheck.network_guard import OfflineGuard
+
+pytestmark = pytest.mark.skipif(not FONT.is_file(), reason="uses the Windows reference font")
+
+
+def form(size=36, paper=255, ink=0):
+    font = ImageFont.truetype(str(FONT), size)
+    page = Image.new("L", (1080, 600), paper)
+    pen = ImageDraw.Draw(page)
+    for i, text in enumerate(["收件人：林小明", "手机：" + PHONE, "家庭地址：星河市青云区朝阳路26号",
+                              "保单号：BX71289346", "邮箱：sample@example.test", "运单号：YT567812349",
+                              "验证码：832167"]):
+        pen.text((30, 14 + 80 * i), text, font=font, fill=ink)
+    return page.convert("RGB")
+
+
+def glare():
+    image = np.asarray(form()).astype(float)
+    strength = np.linspace(0.02, 0.99, image.shape[1])[None, :, None] ** 0.24
+    return Image.fromarray((image * (1 - strength) + 255 * strength).astype("uint8"))
+
+
+def texture():
+    noise = np.random.default_rng(41).normal(0, 12, (600, 1080, 1))
+    return Image.fromarray(np.clip(np.asarray(form(25, 221, 110)) + noise, 0, 255).astype("uint8"))
+
+
+@pytest.mark.parametrize("generate", [
+    form,
+    pytest.param(lambda: form().rotate(11, expand=True, resample=Image.Resampling.BICUBIC,
+                                      fillcolor="white"), id="angle"),
+    pytest.param(lambda: form(15), id="small"),
+    pytest.param(lambda: form(28, 255, 251), id="pale"),
+    pytest.param(lambda: form().resize((530, 300)).filter(ImageFilter.GaussianBlur(0.7)), id="blur"),
+    glare, texture,
+])
+def test_form_categories(generate):
+    with OfflineGuard():
+        result = analyze(generate(), "demo", kinds=("text",))
+    assert not result.warnings
+    assert sorted(d["subtype"] for d in result.detections) == [
+        "contact_name", "email", "otp", "phone", "policy_number", "postal_address", "tracking",
+    ]
+
+
+def test_repeated_digits_export(tmp_path, monkeypatch):
+    monkeypatch.setattr(service, "SESSION", service.Session())
+    for name in ("UPLOADS", "OUTPUTS"):
+        folder = tmp_path / name
+        folder.mkdir()
+        monkeypatch.setattr(service, name, folder)
+    source = Image.new("RGB", (1250, 875), "white")
+    pen = ImageDraw.Draw(source)
+    font = ImageFont.truetype(str(FONT), 40)
+    boxes = []
+    for label, value in [("保单号：", "BX" + PHONE + "AZ"), ("病历号：", "KA" + ID + "JL"),
+                         ("保单号：", PHONE), ("社保号：", ID)]:
+        for prefix in (label, ""):
+            x, y = 52, 14 + len(boxes) * 104
+            pen.text((x, y), prefix + value, font=font, fill="black")
+            _, top, right, bottom = pen.textbbox((x, y), prefix + value, font=font)
+            boxes.append((x + round(pen.textlength(prefix, font=font)), top, right, bottom))
+    data = BytesIO()
+    source.save(data, "PNG")
+    with OfflineGuard():
+        try:
+            analysis = service.detect_upload(data.getvalue())
+            rows = sorted((r for r in analysis["detections"] if r.get("bbox")), key=lambda r: r["bbox"][1])
+            assert len(rows) == 8
+            assert [r["subtype"] for r in rows[1::2]] == ["policy_number", "medical_record", "phone", "idcard"]
+            result = service.process(analysis["source_id"], [r["id"] for r in rows],
+                                     analysis_id=analysis["analysis_id"], method="solid")
+            assert not result["full_recheck"]["unplanned"]
+            assert result["delivery"]["mode"] == "ready"
+            with Image.open(result["output_path"]) as output:
+                for box in boxes:
+                    before = np.asarray(source.crop(box).convert("L"))
+                    after = np.asarray(output.crop(box).convert("L"))
+                    assert (before < 128).any()
+                    assert not ((before < 128) & (after != 0)).any()
+            assert service.resolve_source(analysis["source_id"]).read_bytes() == data.getvalue()
+        finally:
+            service.SESSION.clear()

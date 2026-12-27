@@ -34,6 +34,11 @@ faces and code regions always use solid masks when selected. Passwords may
 contain semicolons, vertical bars or QQ. Inspect both ends of the box when
 the boundary is uncertain. Check spaces and line breaks manually.
 
+A short Chinese name next to a mobile number, an address split across rows,
+or a separate copy of a name or number elsewhere on the page may be flagged
+for review. These suggestions start unchecked. Select each copy you want to
+hide. Once a label is covered, a second scan may lose the context for a copy.
+
 Chinese and English travel labels help locate passenger names, ticket numbers,
 travel orders, booking references and room numbers. Check every printed copy
 and code separately. The same workflow recognizes labeled passport, driving
@@ -49,11 +54,16 @@ on the same page may appear unchecked. Check repeats and values in adjacent
 cells individually. Inspect clinical notes, prescriptions, signatures and
 stamps manually. Add boxes for any details you want to hide.
 
-Check linear barcodes and their printed copies separately. A matching number
+The scanner can straighten some tilted linear barcodes and box the bars in
+the original image. Check the full symbol and its printed number separately. A matching number
 can still be read if only one box is covered. With OpenCV alone the app can
 flag some stripe patterns but cannot decode linear codes. A new sensitive
 field from this extension or a code found outside the plan during the final
 scan blocks delivery. Check the dashed boxes and regenerate the copy.
+
+Purple dashed boxes mark possible code regions that look like separate
+lines of text. Zoom in on the detection view. Add a manual mask and regenerate
+if a code is present. Otherwise, confirm the review before saving.
 
 The app checks the same export for individual downloads, folder access and
 ZIP inclusion. A result marked `confirm` requires review of retained content,

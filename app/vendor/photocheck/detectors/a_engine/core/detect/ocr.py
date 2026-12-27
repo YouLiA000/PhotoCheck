@@ -19,6 +19,7 @@ keeps a single 1600px pass. Recall decides, not the default.
 
 from __future__ import annotations
 
+import re
 import threading
 from dataclasses import dataclass
 from typing import Any, Sequence
@@ -45,6 +46,8 @@ class TextBlock:
     text: str
     bbox: BBox
     score: float
+    # Half-open character ranges and original coordinates for joined OCR cells.
+    parts: tuple[tuple[int, int, BBox], ...] = ()
 
 
 _ENGINES: dict[tuple[int, int, bool], Any] = {}
@@ -114,6 +117,11 @@ def _clahe_gray_bgr(arr: Any) -> Any:
     import cv2
 
     gray = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
+    # Pale print and washed-out scans can occupy just a few gray levels.
+    # Limit stretching to genuinely narrow ranges; avoid amplifying flat noise.
+    low, high, _, _ = cv2.minMaxLoc(gray)
+    if 4 <= high - low < 42:
+        gray = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
     enhanced = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
     return cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR)
 
@@ -148,13 +156,21 @@ def _join_text(left: str, right: str) -> str:
 
 
 def _dedupe(blocks: list[TextBlock], iou_thr: float) -> list[TextBlock]:
-    """Deduplicate dual-scale results: keep the higher score, drop heavy overlap."""
+    """Compare overlapping readings. Do not manufacture digits or flip text."""
     kept: list[TextBlock] = []
     for blk in sorted(blocks, key=lambda b: b.score, reverse=True):
         drop = False
-        for k in kept:
+        for idx, k in enumerate(kept):
             iou = _iou(blk.bbox, k.bbox)
             if iou >= iou_thr or (blk.text == k.text and iou >= 0.3):
+                # The 180-degree classifier can invert a run of repeated
+                # digits and put a check letter at the wrong end. Use the
+                # actual alternate reading only on a close, confident tie.
+                if (iou >= 0.6 and blk.score >= max(0.90, k.score - 0.05)
+                        and _union(blk.bbox, k.bbox)[2] <= 1.1 * min(k.bbox[2], blk.bbox[2])
+                        and re.fullmatch(r"[Xx]\d{17}", k.text)
+                        and re.fullmatch(r"\d{17}[Xx]", blk.text)):
+                    kept[idx] = TextBlock(blk.text, _union(blk.bbox, k.bbox), blk.score)
                 drop = True
                 break
         if not drop:
@@ -195,10 +211,13 @@ def _merge_same_line(blocks: list[TextBlock], cfg: OcrConfig) -> list[TextBlock]
             gap = nxt.bbox[0] - (cur.bbox[0] + cur.bbox[2])
             char_w = cur.bbox[2] / max(1, len(cur.text))
             if gap <= cfg.line_gap_ratio * char_w:
+                joined = _join_text(cur.text, nxt.text)
+                parts = cur.parts or ((0, len(cur.text), cur.bbox),)
                 cur = TextBlock(
-                    text=_join_text(cur.text, nxt.text),
+                    text=joined,
                     bbox=_union(cur.bbox, nxt.bbox),
                     score=max(cur.score, nxt.score),
+                    parts=(*parts, (len(joined) - len(nxt.text), len(joined), nxt.bbox)),
                 )
             else:
                 merged.append(cur)

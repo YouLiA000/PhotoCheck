@@ -6,7 +6,7 @@ import re
 from typing import Sequence
 
 from ..contract import CARE_NUMBERS, CARE_RISK, FIELD_RISK, TRAVEL_RISK, Detection
-from . import care, travel
+from . import care, contacts, travel
 from ._imgutil import iou
 from .entities import _slice_box, find_entities
 from .ocr import TextBlock
@@ -149,6 +149,8 @@ def detect_fields(blocks: Sequence[TextBlock], image_id: str, codes: Sequence[QR
     lines = [b.text.translate(_WIDTH) for b in blocks]
     spans: dict[int, list[tuple[int, int]]] = {}
     found: list[Detection] = []
+    # Only per-image memory. No value, hash or group key enters a record.
+    anchors: dict[str, set[str]] = {}
 
     def add(i: int, start: int, end: int, kind: str, basis: str, weak: bool = False) -> bool:
         occupied = spans.setdefault(i, [])
@@ -156,6 +158,11 @@ def detect_fields(blocks: Sequence[TextBlock], image_id: str, codes: Sequence[QR
             return False
         block = blocks[i]
         occupied.append((start, end))
+        if basis == "label":
+            key = lines[i][start:end].replace(" ", "")
+            copy_kind = contacts.anchor(kind, key)
+            if copy_kind:
+                anchors.setdefault(key, set()).add(copy_kind)
         # OCR can normalize a full-width colon to half-width. Include the
         # separator in the box so the first narrow glyph is not left exposed.
         left = start - 1 if start and lines[i][start - 1] in ":= " else start
@@ -167,6 +174,16 @@ def detect_fields(blocks: Sequence[TextBlock], image_id: str, codes: Sequence[QR
                      "needs_review": bool(weak or block.score < 0.8)},
         ))
         return True
+
+    def extend_address(j: int, *, weak: bool, labelled: bool) -> None:
+        for _ in range(2):
+            below = _neighbor(blocks, j, below_only=True)
+            if below is None or labels[below] or not contacts.address_tail(lines[below], labelled=labelled):
+                return
+            length = _value_end("postal_address", lines[below], "")
+            if not length or not add(below, 0, length, "postal_address", "continuation", weak):
+                return
+            j = below
 
     for i, start, end, weak in _password_spans(blocks, lines):
         add(i, start, end, "password", "label", weak)
@@ -181,9 +198,6 @@ def detect_fields(blocks: Sequence[TextBlock], image_id: str, codes: Sequence[QR
             if pair:
                 add(i, *pair, "barcode_text", "barcode")
 
-    # Exact repetitions are local to one image. No value, hash or group key
-    # is stored in a Detection, report or browser session.
-    numbers: dict[str, set[str]] = {}
     for i, tags in enumerate(labels):
         for index, tag in enumerate(tags):
             kind = tag.lastgroup
@@ -218,10 +232,7 @@ def detect_fields(blocks: Sequence[TextBlock], image_id: str, codes: Sequence[QR
                 if not length:
                     continue
                 weak = blocks[i].score < 0.8 or j != i or (kind in CARE_NUMBERS and " " in value[:length])
-                if add(j, start, start + length, kind, "label", weak) and kind in CARE_NUMBERS:
-                    number = value[:length].replace(" ", "")
-                    if len(number) >= 8:
-                        numbers.setdefault(number, set()).add(kind)
+                add(j, start, start + length, kind, "label", weak)
                 continue
             if kind in TRAVEL_RISK:
                 for a, b in travel.labelled_values(kind, tag[0], value, i in trips):
@@ -237,25 +248,24 @@ def detect_fields(blocks: Sequence[TextBlock], image_id: str, codes: Sequence[QR
             if not length or not add(j, start, start + length, kind, "label", blocks[i].score < 0.8):
                 continue
             if kind == "postal_address" and stop == len(lines[j]):
-                for _ in range(2):
-                    j = _neighbor(blocks, j, below_only=True)
-                    if j is None or labels[j] or not re.search(r"[0-9一二三四五六七八九十]+[号栋幢楼层室单]|路|街|巷", lines[j]):
-                        break
-                    length = _value_end(kind, lines[j], "")
-                    if not length or not add(j, 0, length, kind, "continuation"):
-                        break
+                extend_address(j, weak=found[-1].details["needs_review"], labelled=True)
 
     for i, line in enumerate(lines):
-        if numbers and not labels[i] and not spans.get(i):
+        if anchors and not labels[i] and not spans.get(i):
             # Only an isolated, unambiguous copy. A separately printed
             # barcode number already has its own, stronger evidence.
-            matches = numbers.get(line.replace(" ", ""))
+            matches = anchors.get(line.replace(" ", ""))
             # Keep standalone phones and IDs selected by default. An embedded
             # match would leave the prefix or suffix outside the redaction.
             if matches and len(matches) == 1 and not _is_standalone_identifier(line):
                 kind = next(iter(matches))
                 if not any(d.subtype == kind and iou(blocks[i].bbox, d.bbox) >= 0.75 for d in found):
-                    add(i, 0, len(line), kind, "repeat", True)
+                    add(i, 0, len(line), kind, "repeat" if kind in CARE_NUMBERS else "format", True)
+        if not labels[i] and not spans.get(i):
+            neighbor = _neighbor(blocks, i) if len(line) <= 16 else None
+            for start, end, kind in contacts.candidate(i, lines, blocks, neighbor):
+                if add(i, start, end, kind, "format", True) and kind == "postal_address":
+                    extend_address(i, weak=True, labelled=False)
         for start, end in travel.plates(line):
             add(i, start, end, "license_plate", "format")
         for match in _EMAIL.finditer(line):
