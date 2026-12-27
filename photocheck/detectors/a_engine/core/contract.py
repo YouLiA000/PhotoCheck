@@ -33,12 +33,19 @@ BBox = tuple[int, int, int, int]
 
 FIELD_VERSION = "photocheck/v4.1"
 TRAVEL_VERSION = "photocheck/v4.2"
+CARE_VERSION = "photocheck/v4.3"
+CARE_NAMES = {"patient_name": 2, "policyholder_name": 2, "insured_name": 2}
+CARE_NUMBERS = {
+    "medical_record": 3, "visit_number": 3, "social_security": 3,
+    "health_insurance": 3, "policy_number": 3,
+}
+CARE_RISK = {**CARE_NAMES, **CARE_NUMBERS}
 TRAVEL_RISK = {
     "passenger_name": 2, "ticket_number": 2, "travel_order": 2, "booking_ref": 3,
     "passport": 3, "driver_license": 3, "student_id": 2, "license_plate": 2, "room_number": 2,
 }
 FIELD_RISK = {
-    **TRAVEL_RISK,
+    **TRAVEL_RISK, **CARE_RISK,
     "contact_name": 2, "postal_address": 3, "email": 2, "wechat": 2, "qq": 2,
     "bank_card": 3, "otp": 3, "password": 3, "tracking": 2, "barcode_text": 2,
 }
@@ -48,6 +55,8 @@ FIELD_BASIS = ("label", "format", "checksum", "barcode", "continuation")
 def _detection_version(subtype: str) -> str:
     if not isinstance(subtype, str):
         raise ContractError("expected a string subtype")
+    if subtype in CARE_RISK:
+        return CARE_VERSION
     if subtype in TRAVEL_RISK:
         return TRAVEL_VERSION
     return FIELD_VERSION if subtype in FIELD_RISK else CONTRACT_VERSION
@@ -212,7 +221,13 @@ def _check_details(kind: str, subtype: str, details: Any, where: str) -> dict[st
         raise ContractError(f"{where}: missing required details for {kind}/{subtype}: {sorted(missing)}")
 
     if kind == "text" and subtype in FIELD_RISK:
-        if (details["masked_preview"] != "****" or details["basis"] not in FIELD_BASIS
+        basis = details["basis"]
+        valid_basis = basis in FIELD_BASIS
+        if subtype in CARE_RISK:
+            valid_basis = basis == "label" or (
+                subtype in CARE_NUMBERS and basis == "repeat" and details["needs_review"] is True
+            )
+        if (details["masked_preview"] != "****" or not valid_basis
                 or type(details["needs_review"]) is not bool):
             raise ContractError("invalid masked field evidence")
         return dict(details)

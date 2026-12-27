@@ -174,11 +174,12 @@ def analyze(
             warnings.append(f"OCR field matching failed, skipped: {type(exc).__name__}")
         try:
             legacy = blocks_to_detections(blocks, image_id, cfg=cfg.ocr, store=store, occupied=occupied)
-            # An overlapping OCR pass can also return the same licence digits
+            # An overlapping OCR pass can also return licence or insurance digits
             # as an ID number. Keep separate printed copies independently.
-            licences = [f.bbox for f in fields if f.subtype == "driver_license"]
+            identity_boxes = [f.bbox for f in fields
+                              if f.subtype in {"driver_license", "social_security", "health_insurance"}]
             detections[:0] = [d for d in legacy if d.subtype != "idcard"
-                              or not any(iou(d.bbox, box) >= 0.75 for box in licences)]
+                              or not any(iou(d.bbox, box) >= 0.75 for box in identity_boxes)]
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"OCR failed, skipped: {type(exc).__name__}")
         detections.extend(fields)

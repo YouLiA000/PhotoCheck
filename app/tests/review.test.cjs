@@ -326,6 +326,27 @@ test('travel references and codes are independent and mixed choices are visible'
   assert.match(context.evidenceLabel({subtype:'license_plate',basis:'format'}), /车牌/);
 });
 
+test('care form repeats need review and never toggle the labelled copies or code', () => {
+  const {context} = reviewContext();
+  const items = [
+    {id:'a', subtype:'policy_number'}, {id:'b', subtype:'policy_number'},
+    {id:'c', subtype:'policy_number', basis:'repeat', needs_review:true},
+    {id:'d', kind:'qr', subtype:'qr_code'}, {id:'e', subtype:'insured_name'}
+  ];
+  const selection = context.initialSelection(items);
+  assert.deepEqual([...selection], ['a', 'b', 'd', 'e']);
+  assert.match(context.fieldNotes(items, selection).join(''), /重复信息/);
+  assert.match(context.evidenceLabel(items[2]), /同页编号/);
+  selection.add('c');
+  const notes = context.fieldNotes(items, selection).join('');
+  assert.doesNotMatch(notes, /仍保留/);
+  assert.match(notes, /签名和印章/);
+  selection.delete('d');
+  assert.match(context.fieldNotes(items, selection).join(''), /码区/);
+  assert.equal(context.isExtendedField({contract_version:'photocheck/v4.3'}), true);
+  assert.doesNotMatch(context.fieldNotes([{subtype:'phone'}], new Set()).join(''), /签名和印章/);
+});
+
 function batchContext() {
   const env = reviewContext({realDownload: true});
   env.rows = vm.runInContext(`

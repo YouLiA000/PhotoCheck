@@ -22,7 +22,7 @@
 
 ## v4.1 文字发现扩展
 
-旧记录沿用 `photocheck/v4`。同一图片可以包含 v4、v4.1、v4.2 的 Detection，按每条记录的版本校验。以下十类使用 `photocheck/v4.1`。旧版程序需要先升级校验器才能读新类别。
+旧记录沿用 `photocheck/v4`。同一图片可以包含 v4、v4.1、v4.2、v4.3 的 Detection，按每条记录的版本校验。以下十类使用 `photocheck/v4.1`。旧版程序需要先升级校验器才能读新类别。
 
 | 子类 | 内容 |
 |---|---|
@@ -48,7 +48,21 @@
 | `passport`、`driver_license`、`student_id` | 护照号、驾驶证号、学号 | 强制实心 |
 | `license_plate`、`room_number` | 车牌号、房间号 | 按选择 |
 
-票据编号、证件号与码区可以分开选择，发现项不会保存可用于反查的原始内容。同一号码印在多个位置时，按位置分别处理。计划外的 v4.1 或 v4.2 字段在交付时一律拦截。应用层展示和强制实心策略见 [field_policy.py](../photocheck/contract/field_policy.py)。
+票据编号、证件号与码区可以分开选择，发现项不会保存可用于反查的原始内容。同一号码印在多个位置时，按位置分别处理。计划外的 v4.1、v4.2 或 v4.3 字段在交付时一律拦截。应用层展示和强制实心策略见 [field_policy.py](../photocheck/contract/field_policy.py)。
+
+## v4.3 医疗、社保与保险单据
+
+新版本只用于以下八种文字 Detection。其他记录和旧类别的版本不变。
+
+| 子类 | 含义 | 选中后 |
+|---|---|---|
+| `patient_name`、`policyholder_name`、`insured_name` | 患者、投保人、被保险人姓名 | 按选择 |
+| `medical_record`、`visit_number` | 病历号、就诊号 | 强制实心 |
+| `social_security`、`health_insurance`、`policy_number` | 社保号、医保号、保单号 | 强制实心 |
+
+`details` 仅含固定为 `****` 的 `masked_preview`、布尔值 `needs_review` 和枚举 `basis`。
+带标签的记录使用 `label`。独立重复印刷的编号才允许使用 `repeat`，且必须设置
+`needs_review=true`。同页匹配仅在一次检测的内存中进行，记录不含原值、尾号或可关联的指纹。
 
 ## 怎么用
 

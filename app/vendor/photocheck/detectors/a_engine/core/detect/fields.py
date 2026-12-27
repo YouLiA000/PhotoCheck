@@ -5,8 +5,9 @@ from __future__ import annotations
 import re
 from typing import Sequence
 
-from ..contract import FIELD_RISK, TRAVEL_RISK, Detection
-from . import travel
+from ..contract import CARE_NUMBERS, CARE_RISK, FIELD_RISK, TRAVEL_RISK, Detection
+from . import care, travel
+from ._imgutil import iou
 from .entities import _slice_box, find_entities
 from .ocr import TextBlock
 from .qr import QRHit
@@ -17,7 +18,7 @@ _PASSWORD = re.compile(r"(?:登录|初始|临时|支付|查询|WiFi)?密码|口�
 _PASSWORD_PREFIX = re.compile(r"[\s】]*(?:为|是)?\s*[:=]?[\s【]*")
 _PASSWORD_RUN = re.compile(r"[!-~]{4,}")
 _LABEL = re.compile(
-    travel.LABELS
+    care.LABELS + "|" + travel.LABELS
     + r"|(?P<contact_name>收件人|寄件人|发件人|收货人|联系人|姓名|收方姓名|寄方姓名)"
     r"|(?P<postal_address>(?:收货|寄件|收件|公司|工作|家庭|联系|详细|通讯)?地址|住址|门牌号)"
     r"|(?P<wechat>微信(?:号|ID)|微信(?=\s*:))"
@@ -136,6 +137,13 @@ def _printed_code(block: TextBlock, line: str, hit: QRHit) -> tuple[int, int] | 
     return None
 
 
+def _is_standalone_identifier(line: str) -> bool:
+    """Only a full phone or ID match can replace a repeated number's entire box."""
+    value = line.strip(" ")
+    # EntityMatch.end is inclusive and refers to the original, possibly grouped text.
+    return any(hit.start == 0 and hit.end == len(value) - 1 for hit in find_entities(value))
+
+
 def detect_fields(blocks: Sequence[TextBlock], image_id: str, codes: Sequence[QRHit]):
     """Return safe records and occupied half-open spans for the legacy recognizer."""
     lines = [b.text.translate(_WIDTH) for b in blocks]
@@ -173,10 +181,13 @@ def detect_fields(blocks: Sequence[TextBlock], image_id: str, codes: Sequence[QR
             if pair:
                 add(i, *pair, "barcode_text", "barcode")
 
+    # Exact repetitions are local to one image. No value, hash or group key
+    # is stored in a Detection, report or browser session.
+    numbers: dict[str, set[str]] = {}
     for i, tags in enumerate(labels):
         for index, tag in enumerate(tags):
             kind = tag.lastgroup
-            if kind in {"stop", "travel_stop", "password"}:
+            if kind in {"stop", "travel_stop", "care_stop", "password"}:
                 continue
             j = i
             stop = tags[index + 1].start() if index + 1 < len(tags) else len(lines[i])
@@ -185,6 +196,11 @@ def detect_fields(blocks: Sequence[TextBlock], image_id: str, codes: Sequence[QR
                 if index + 1 < len(tags):
                     continue
                 j = _neighbor(blocks, i)
+                # In a table's header row the nearest right cell can itself
+                # be a header. Only consider the aligned cell underneath it.
+                if (kind in CARE_RISK and j is not None and labels[j]
+                        and not lines[j][:labels[j][0].start()].strip()):
+                    j = _neighbor(blocks, i, below_only=True)
                 if j is None:
                     continue
                 if blocks[j].bbox[1] - blocks[i].bbox[1] > blocks[i].bbox[3] / 2 and (
@@ -194,6 +210,19 @@ def detect_fields(blocks: Sequence[TextBlock], image_id: str, codes: Sequence[QR
                 stop = labels[j][0].start() if labels[j] else len(lines[j])
                 start = _SEPARATOR.match(lines[j], 0, stop).end()
             value = lines[j][start:stop]
+            if kind in CARE_RISK:
+                if (kind not in CARE_NUMBERS and j == i and start == tag.end()
+                        and not tag[0].endswith("姓名") and not tag[0].isascii()):
+                    continue
+                length = care.value_end(kind, value)
+                if not length:
+                    continue
+                weak = blocks[i].score < 0.8 or j != i or (kind in CARE_NUMBERS and " " in value[:length])
+                if add(j, start, start + length, kind, "label", weak) and kind in CARE_NUMBERS:
+                    number = value[:length].replace(" ", "")
+                    if len(number) >= 8:
+                        numbers.setdefault(number, set()).add(kind)
+                continue
             if kind in TRAVEL_RISK:
                 for a, b in travel.labelled_values(kind, tag[0], value, i in trips):
                     add(j, start + a, start + b, kind, "label", blocks[i].score < 0.8)
@@ -217,6 +246,16 @@ def detect_fields(blocks: Sequence[TextBlock], image_id: str, codes: Sequence[QR
                         break
 
     for i, line in enumerate(lines):
+        if numbers and not labels[i] and not spans.get(i):
+            # Only an isolated, unambiguous copy. A separately printed
+            # barcode number already has its own, stronger evidence.
+            matches = numbers.get(line.replace(" ", ""))
+            # Keep standalone phones and IDs selected by default. An embedded
+            # match would leave the prefix or suffix outside the redaction.
+            if matches and len(matches) == 1 and not _is_standalone_identifier(line):
+                kind = next(iter(matches))
+                if not any(d.subtype == kind and iou(blocks[i].bbox, d.bbox) >= 0.75 for d in found):
+                    add(i, 0, len(line), kind, "repeat", True)
         for start, end in travel.plates(line):
             add(i, start, end, "license_plate", "format")
         for match in _EMAIL.finditer(line):
