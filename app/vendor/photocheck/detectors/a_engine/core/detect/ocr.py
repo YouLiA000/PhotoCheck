@@ -178,16 +178,37 @@ def _dedupe(blocks: list[TextBlock], iou_thr: float) -> list[TextBlock]:
     return kept
 
 
-def _separate_identifiers(left: str, right: str) -> bool:
-    """Joining two complete numbers would erase their boundary during normalization."""
-    if len(left) < 11 or len(right) < 11:
-        return False
-    # entities imports TextBlock from this module. Reuse its phone and ID rules
-    # at merge time so grouped digits and full-width characters behave alike.
-    from .entities import find_entities
+def _adjacent(left: TextBlock, right: TextBlock, cfg: OcrConfig) -> bool:
+    gap = right.bbox[0] - (left.bbox[0] + left.bbox[2])
+    return gap <= cfg.line_gap_ratio * (left.bbox[2] / max(1, len(left.text)))
 
-    return (any(hit.end == len(left) - 1 for hit in find_entities(left))
-            and any(hit.start == 0 for hit in find_entities(right)))
+
+def _join_blocks(left: TextBlock, right: TextBlock) -> TextBlock:
+    joined = _join_text(left.text, right.text)
+    parts = left.parts or ((0, len(left.text), left.bbox),)
+    return TextBlock(joined, _union(left.bbox, right.bbox), max(left.score, right.score),
+                     (*parts, (len(joined) - len(right.text), len(joined), right.bbox)))
+
+
+def _separate_identifiers(left: str, line: list[TextBlock], index: int, cfg: OcrConfig) -> bool:
+    """Look ahead across adjacent cells before appending a second number's first digits."""
+    if len(left) < 11:
+        return False
+    from .entities import find_entities, normalize_with_index
+
+    _, positions = normalize_with_index(left)
+    if not positions or not any(hit.end == positions[-1] for hit in find_entities(left)):
+        return False
+    right = line[index]
+    while True:
+        _, positions = normalize_with_index(right.text)
+        if positions and any(hit.start == positions[0] for hit in find_entities(right.text)):
+            return True
+        # No supported phone or ID needs more than 18 normalized characters.
+        index += 1
+        if len(positions) >= 18 or index == len(line) or not _adjacent(right, line[index], cfg):
+            return False
+        right = _join_blocks(right, line[index])
 
 
 def _merge_same_line(blocks: list[TextBlock], cfg: OcrConfig) -> list[TextBlock]:
@@ -219,23 +240,47 @@ def _merge_same_line(blocks: list[TextBlock], cfg: OcrConfig) -> list[TextBlock]
     for line in lines:
         line.sort(key=lambda b: b.bbox[0])
         cur = line[0]
-        for nxt in line[1:]:
-            gap = nxt.bbox[0] - (cur.bbox[0] + cur.bbox[2])
-            char_w = cur.bbox[2] / max(1, len(cur.text))
-            if gap <= cfg.line_gap_ratio * char_w and not _separate_identifiers(cur.text, nxt.text):
-                joined = _join_text(cur.text, nxt.text)
-                parts = cur.parts or ((0, len(cur.text), cur.bbox),)
-                cur = TextBlock(
-                    text=joined,
-                    bbox=_union(cur.bbox, nxt.bbox),
-                    score=max(cur.score, nxt.score),
-                    parts=(*parts, (len(joined) - len(nxt.text), len(joined), nxt.bbox)),
-                )
+        for index, nxt in enumerate(line[1:], 1):
+            if _adjacent(cur, nxt, cfg) and not _separate_identifiers(cur.text, line, index, cfg):
+                cur = _join_blocks(cur, nxt)
             else:
                 merged.append(cur)
                 cur = nxt
         merged.append(cur)
     return merged
+
+
+def _recover_digit_gap(block: TextBlock, arr: Any) -> TextBlock:
+    """Recover whitespace omitted by OCR between a CJK prefix and trailing digits."""
+    if block.parts:
+        return block
+    match = re.search(r"[\u3400-\u9fff](\s*)(1[3-9][0-9]{9})$", block.text)
+    if not match:
+        return block
+
+    import cv2
+    import numpy as np
+
+    x, y, w, h = block.bbox
+    gray = cv2.cvtColor(arr[y:y+h, x:x+w], cv2.COLOR_BGR2GRAY)
+    if np.median(gray) < 180 or int(gray.max()) - int(gray.min()) < 80:
+        return block
+    # Require eleven separate, regularly spaced digit columns. Do not split
+    # at an arbitrary gap inside a name or street address.
+    ink = (gray < 160).any(axis=0)
+    runs = np.flatnonzero(np.diff(np.r_[False, ink, False])).reshape(-1, 2)
+    if len(runs) < 12:
+        return block
+    steps = np.diff(runs[-11:].mean(axis=1))
+    pitch = np.median(steps)
+    end, start = int(runs[-12, 1]), int(runs[-11, 0])
+    if (steps.min() < 0.7 * pitch or steps.max() > 1.3 * pitch
+            or start - end < 0.5 * pitch or start - end > 2 * pitch):
+        return block
+    return TextBlock(block.text, block.bbox, block.score, (
+        (0, match.start(1), (x, y, end, h)),
+        (match.start(2), len(block.text), (x + start, y, w - start, h)),
+    ))
 
 
 def _run_engine(arr: Any, cfg: OcrConfig) -> list[tuple[Any, str, float]]:
@@ -305,5 +350,7 @@ def detect_text_blocks(
 
     blocks = [b for b in _dedupe(raw, cfg.merge_iou) if b.score >= cfg.min_score]
     blocks = _merge_same_line(blocks, cfg)
+    if roi is None:
+        blocks = [_recover_digit_gap(block, arr) for block in blocks]
     blocks.sort(key=lambda b: (b.bbox[1], b.bbox[0]))
     return blocks

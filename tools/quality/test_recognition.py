@@ -9,6 +9,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from app import service
 from app.tests.test_care_export import FONT
 from app.tests.test_recognition_accuracy import ID, PHONE
+from photocheck.detectors.a_engine.core.detect import ocr
 from photocheck.detectors.a_engine.core.detect.pipeline import analyze
 from photocheck.network_guard import OfflineGuard
 
@@ -55,12 +56,96 @@ def test_form_categories(generate):
     ]
 
 
-def test_repeated_digits_export(tmp_path, monkeypatch):
+@pytest.fixture
+def export_session(tmp_path, monkeypatch):
     monkeypatch.setattr(service, "SESSION", service.Session())
     for name in ("UPLOADS", "OUTPUTS"):
         folder = tmp_path / name
         folder.mkdir()
         monkeypatch.setattr(service, name, folder)
+    with OfflineGuard():
+        try:
+            yield
+        finally:
+            service.SESSION.clear()
+
+
+def assert_solid(source, output, box):
+    """Check all pixels between the outermost strokes, including white space."""
+    before = np.asarray(source.crop(box).convert("L"))
+    after = np.asarray(output.crop(box).convert("L"))
+    ys, xs = np.where(before < 128)
+    assert xs.size
+    assert not after[ys.min():ys.max() + 1, xs.min():xs.max() + 1].any(), box
+
+
+def test_split_phone_export(export_session, monkeypatch):
+    other = PHONE[:-1] + "7"
+    split = [PHONE[:3], PHONE[3:7], PHONE[7:]]
+    source = Image.new("RGB", (800, 480), "white")
+    pen = ImageDraw.Draw(source)
+    font = ImageFont.truetype(str(FONT), 40)
+    cells, regions = [], []
+    for i, line in enumerate([[other, *split], [*split, other], [PHONE + "·", other],
+                              [PHONE, "-" + other], [PHONE, "·", other], split]):
+        x, y = 40, 10 + 76 * i
+        for part in line:
+            pen.text((x, y), part, font=font, fill="black")
+            width = round(pen.textlength(part, font=font))
+            cells.append(ocr.TextBlock(part, (x, y, width, 60), 0.99))
+            digits = part.strip("·-")
+            if digits:
+                left = x + round(pen.textlength(part[:part.index(digits)], font=font))
+                regions.append((left, y, left + round(pen.textlength(digits, font=font)), y + 60))
+            x += width + 3
+    data = BytesIO()
+    source.save(data, "PNG")
+    # Control the initial cell boundaries only. Recheck the export with real OCR.
+    with monkeypatch.context() as patch:
+        patch.setattr(ocr, "detect_text_blocks", lambda image, cfg: ocr._merge_same_line(cells, cfg))
+        analysis = service.detect_upload(data.getvalue())
+    rows = [r for r in analysis["detections"] if r.get("bbox")]
+    assert [r["subtype"] for r in rows] == ["phone"] * 11
+    result = service.process(analysis["source_id"], [r["id"] for r in rows],
+                             analysis_id=analysis["analysis_id"], method="solid")
+    assert result["delivery"]["mode"] == "ready"
+    with Image.open(result["output_path"]) as output:
+        for box in regions:
+            assert_solid(source, output, box)
+
+
+def test_real_contact_and_phone_selections(export_session):
+    """Measure the printed glyphs independently of OCR and the predicted boxes."""
+    source = Image.new("RGB", (910, 360), "white")
+    pen = ImageDraw.Draw(source)
+    font = ImageFont.truetype(str(FONT), 46)
+    regions = []
+    for y, kind, contact in [(55, "contact_name", "顾宁"), (195, "postal_address", "青云路28号")]:
+        label = "，" + contact
+        pen.text((60, y), label + " " + PHONE, font=font, fill="black")
+        left = 60 + round(pen.textlength("，", font=font))
+        end = 60 + round(pen.textlength(label, font=font))
+        phone = 60 + round(pen.textlength(label + " ", font=font))
+        regions.extend([(kind, (left, y, end, y + 65)), ("phone", (phone, y, 900, y + 65))])
+    data = BytesIO()
+    source.save(data, "PNG")
+    analysis = service.detect_upload(data.getvalue())
+    rows = [r for r in analysis["detections"] if r.get("bbox")]
+    assert sorted(r["subtype"] for r in rows) == ["contact_name", "phone", "phone", "postal_address"]
+    for choice in ("contact_name", "postal_address", "phone", "all"):
+        selected = [r["id"] for r in rows if choice in (r["subtype"], "all")]
+        result = service.process(analysis["source_id"], selected,
+                                 analysis_id=analysis["analysis_id"], method="solid")
+        assert result["delivery"]["mode"] == ("ready" if choice == "all" else "confirm")
+        with Image.open(result["output_path"]) as output:
+            for kind, box in regions:
+                if choice in (kind, "all"):
+                    assert_solid(source, output, box)
+                else:
+                    assert source.crop(box).tobytes() == output.crop(box).convert("RGB").tobytes(), (choice, box)
+
+
+def test_repeated_digits_export(export_session):
     source = Image.new("RGB", (1250, 875), "white")
     pen = ImageDraw.Draw(source)
     font = ImageFont.truetype(str(FONT), 40)
@@ -74,22 +159,15 @@ def test_repeated_digits_export(tmp_path, monkeypatch):
             boxes.append((x + round(pen.textlength(prefix, font=font)), top, right, bottom))
     data = BytesIO()
     source.save(data, "PNG")
-    with OfflineGuard():
-        try:
-            analysis = service.detect_upload(data.getvalue())
-            rows = sorted((r for r in analysis["detections"] if r.get("bbox")), key=lambda r: r["bbox"][1])
-            assert len(rows) == 8
-            assert [r["subtype"] for r in rows[1::2]] == ["policy_number", "medical_record", "phone", "idcard"]
-            result = service.process(analysis["source_id"], [r["id"] for r in rows],
-                                     analysis_id=analysis["analysis_id"], method="solid")
-            assert not result["full_recheck"]["unplanned"]
-            assert result["delivery"]["mode"] == "ready"
-            with Image.open(result["output_path"]) as output:
-                for box in boxes:
-                    before = np.asarray(source.crop(box).convert("L"))
-                    after = np.asarray(output.crop(box).convert("L"))
-                    assert (before < 128).any()
-                    assert not ((before < 128) & (after != 0)).any()
-            assert service.resolve_source(analysis["source_id"]).read_bytes() == data.getvalue()
-        finally:
-            service.SESSION.clear()
+    analysis = service.detect_upload(data.getvalue())
+    rows = sorted((r for r in analysis["detections"] if r.get("bbox")), key=lambda r: r["bbox"][1])
+    assert len(rows) == 8
+    assert [r["subtype"] for r in rows[1::2]] == ["policy_number", "medical_record", "phone", "idcard"]
+    result = service.process(analysis["source_id"], [r["id"] for r in rows],
+                             analysis_id=analysis["analysis_id"], method="solid")
+    assert not result["full_recheck"]["unplanned"]
+    assert result["delivery"]["mode"] == "ready"
+    with Image.open(result["output_path"]) as output:
+        for box in boxes:
+            assert_solid(source, output, box)
+    assert service.resolve_source(analysis["source_id"]).read_bytes() == data.getvalue()
