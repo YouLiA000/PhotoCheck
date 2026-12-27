@@ -49,7 +49,8 @@ def decide(report: dict[str, Any], image_id: str, verification: dict) -> dict[st
         reasons.append("发现计划外二维码或未遮盖的码区，请补框后重新生成")
     elif report["qr_probe_status"] != "completed" or report["undecoded_qr"] != []:
         reasons.append("二维码形状检查未完成，请重新生成")
-    if any(hit.get("contract_version") in {"photocheck/v4.1", "photocheck/v4.2"} for hit in hits or []):
+    if any(hit.get("contract_version") in {"photocheck/v4.1", "photocheck/v4.2", "photocheck/v4.3"}
+           for hit in hits or []):
         state = "failed"
         reasons.append("整图重扫发现计划外敏感字段，请核对位置并补框后重新生成")
     if not report["exiftool"]:

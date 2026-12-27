@@ -56,6 +56,9 @@ PROVISIONAL_SCORE = {
     **{("text", key): 2 for key in ("passenger_name", "ticket_number", "travel_order",
                                     "student_id", "license_plate", "room_number")},
     **{("text", key): 3 for key in ("booking_ref", "passport", "driver_license")},
+    **{("text", key): 2 for key in ("patient_name", "policyholder_name", "insured_name")},
+    **{("text", key): 3 for key in ("medical_record", "visit_number", "social_security",
+                                    "health_insurance", "policy_number")},
     ("meta", "datetime"): 2,        # 规格卡未写。可精确到秒并与位置交叉，介于设备型号 1 与精确 GPS 3 之间
     ("meta", "thumbnail"): 3,       # 规格卡未写。缩略图是原图副本，可能带完整 GPS —— 等同"精确 GPS"
     ("meta", "software"): 1,        # 规格卡未写。编辑软件名，等同"设备型号"

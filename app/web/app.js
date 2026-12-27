@@ -287,6 +287,15 @@ function fieldNotes(items, selected) {
   } else if (items.some(d => d.subtype === 'password')) {
     notes.push('请核对密码框首尾，留意空格、符号和换行。');
   }
+  const care = items.filter(d => ['patient_name', 'policyholder_name', 'insured_name',
+    'medical_record', 'visit_number', 'social_security', 'health_insurance', 'policy_number'].includes(d.subtype));
+  if (care.length) {
+    const related = care.concat(items.filter(d => d.kind === 'qr' || d.subtype === 'barcode_text'));
+    if (related.some(d => !selected.has(d.id))) {
+      notes.push('仍保留部分姓名、编号或码区，请逐处核对单据上的重复信息。');
+    }
+    notes.push('请检查诊断正文、签名和印章，必要时手动补框。');
+  }
   const ticket = items.filter(d => ['ticket_number', 'travel_order', 'booking_ref'].includes(d.subtype));
   if (ticket.length) {
     const others = items.filter(d => d.kind === 'qr' || d.subtype === 'barcode_text');
@@ -422,7 +431,7 @@ function riskColor(risk) {
 }
 
 function isExtendedField(d) {
-  return ['photocheck/v4.1', 'photocheck/v4.2'].includes(d.contract_version);
+  return ['photocheck/v4.1', 'photocheck/v4.2', 'photocheck/v4.3'].includes(d.contract_version);
 }
 
 function subtypeLabel(d) {
@@ -487,6 +496,7 @@ function renderChecklist() {
 function evidenceLabel(item) {
   if (item.subtype === 'license_plate') return '文字识别 · 车牌格式';
   if (item.subtype === 'password' && item.needs_review) return '文字识别 · 请核对密码边界';
+  if (item.basis === 'repeat') return '文字识别 · 与同页编号相同，请核对';
   const reasons = {label: '字段标签与内容', format: '邮箱格式', checksum: '号码校验位相符',
     barcode: '与上方条码内容一致', continuation: '上方地址的续行'};
   if (item.basis && reasons[item.basis]) return '文字识别 · ' + reasons[item.basis];
@@ -977,7 +987,7 @@ function init() {
   });
 
   $('#method').addEventListener('change', (e) => {
-    const solidNote = '人脸、码区、票据编号、护照号、驾驶证号、学号、银行卡号、密码和验证码始终实心遮盖。';
+    const solidNote = '人脸、码区、票据编号、护照号、驾驶证号、学号、病历号、就诊号、社保号、医保号、保单号、银行卡号、密码和验证码选中后始终实心遮盖。';
     const notes = {
       solid: '纯色块：整块覆盖，仍需检查覆盖范围。',
       mosaic: solidNote,

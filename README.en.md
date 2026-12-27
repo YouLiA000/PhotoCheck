@@ -42,6 +42,13 @@ readable by OCR. Ticket and booking identifiers, document numbers and student
 IDs always use solid masks when selected. Check oblique plates, unlabeled
 values and machine-readable lines manually.
 
+For medical and insurance forms, review patient, policyholder and insured names
+separately. Selected medical record, visit, social security, health insurance
+and policy numbers use solid masks. A matching standalone number elsewhere
+on the same page may appear unchecked. Check repeats and values in adjacent
+cells individually. Inspect clinical notes, prescriptions, signatures and
+stamps manually. Add boxes for any details you want to hide.
+
 Check linear barcodes and their printed copies separately. A matching number
 can still be read if only one box is covered. With OpenCV alone the app can
 flag some stripe patterns but cannot decode linear codes. A new sensitive
