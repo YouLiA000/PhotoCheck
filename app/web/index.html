@@ -57,8 +57,11 @@
     <section class="scope">
       <h2>自动检查范围</h2>
       <ul>
-        <li><b>文字</b>手机号 · 身份证号</li>
-        <li><b>二维码</b>Wi-Fi 密码 · 名片 · 收款码 · 链接</li>
+        <li><b>个人信息</b>姓名 · 地址 · 手机号 · 身份证号</li>
+        <li><b>联络账号</b>邮箱 · 微信号 · QQ 号</li>
+        <li><b>支付登录</b>银行卡号 · 验证码 · 密码</li>
+        <li><b>快递面单</b>快递单号 · 条码与印刷号码</li>
+        <li><b>二维码</b>Wi-Fi · 名片 · 收款码 · 链接</li>
         <li><b>人脸</b>可见人脸区域</li>
         <li><b>元数据</b>位置 · 时间 · 设备 · 缩略图 · 附加标注等</li>
       </ul>
@@ -166,8 +169,8 @@
         <span>自动项遮盖方式</span>
         <select id="method">
           <option value="solid">纯色块（最稳）</option>
-          <option value="blur">高斯模糊（人脸自动实心）</option>
-          <option value="mosaic">马赛克（人脸自动实心）</option>
+          <option value="blur">高斯模糊（部分项强制实心）</option>
+          <option value="mosaic">马赛克（部分项强制实心）</option>
         </select>
       </label>
       <button class="primary" id="btnProcess" disabled>生成脱敏副本</button>

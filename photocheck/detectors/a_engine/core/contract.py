@@ -31,10 +31,17 @@ CONTRACT_VERSION = "photocheck/v4"
 
 BBox = tuple[int, int, int, int]
 
-# kind -> allowed subtypes (v4 enum; do not add or remove entries)
+FIELD_VERSION = "photocheck/v4.1"
+FIELD_RISK = {
+    "contact_name": 2, "postal_address": 3, "email": 2, "wechat": 2, "qq": 2,
+    "bank_card": 3, "otp": 3, "password": 3, "tracking": 2, "barcode_text": 2,
+}
+FIELD_BASIS = ("label", "format", "checksum", "barcode", "continuation")
+
+# Existing records retain the v4 tag. Only new text detections use v4.1.
 KIND_SUBTYPES: dict[str, tuple[str, ...]] = {
     "meta": ("gps", "datetime", "device", "serial", "thumbnail", "software"),
-    "text": ("phone", "idcard"),
+    "text": ("phone", "idcard", *FIELD_RISK),
     "qr": (
         "qr_wechat_card",
         "qr_wechat_group",
@@ -107,6 +114,8 @@ def allowed_detail_keys(kind: str, subtype: str) -> frozenset[str]:
     if kind == "meta":
         return _META_KEYS
     if kind == "text":
+        if subtype in FIELD_RISK:
+            return frozenset({"masked_preview", "basis", "needs_review"})
         if subtype == "phone":
             return _TEXT_PHONE_KEYS
         if subtype == "idcard":
@@ -131,6 +140,8 @@ def allowed_detail_keys(kind: str, subtype: str) -> frozenset[str]:
 
 
 def required_detail_keys(kind: str, subtype: str) -> frozenset[str]:
+    if kind == "text" and subtype in FIELD_RISK:
+        return allowed_detail_keys(kind, subtype)
     if kind == "text" and subtype == "idcard":
         return frozenset({"idcard_check"})
     if kind == "qr":
@@ -185,6 +196,12 @@ def _check_details(kind: str, subtype: str, details: Any, where: str) -> dict[st
     missing = required_detail_keys(kind, subtype) - keys
     if missing:
         raise ContractError(f"{where}: missing required details for {kind}/{subtype}: {sorted(missing)}")
+
+    if kind == "text" and subtype in FIELD_RISK:
+        if (details["masked_preview"] != "****" or details["basis"] not in FIELD_BASIS
+                or type(details["needs_review"]) is not bool):
+            raise ContractError("invalid masked field evidence")
+        return dict(details)
 
     out: dict[str, Any] = {}
     for k, v in details.items():
@@ -309,7 +326,7 @@ class Detection:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "contract_version": CONTRACT_VERSION,
+            "contract_version": FIELD_VERSION if self.subtype in FIELD_RISK else CONTRACT_VERSION,
             "record_type": "Detection",
             "id": self.id,
             "image_id": self.image_id,
@@ -343,10 +360,9 @@ class Detection:
         missing = expected - set(data)
         if missing:
             raise ContractError(f"Detection is missing field(s) {sorted(missing)}")
-        if data["contract_version"] != CONTRACT_VERSION:
-            raise ContractError(
-                f"contract_version must be {CONTRACT_VERSION}, got {data['contract_version']!r}"
-            )
+        version = FIELD_VERSION if data["subtype"] in FIELD_RISK else CONTRACT_VERSION
+        if data["contract_version"] != version:
+            raise ContractError(f"contract_version must be {version}")
         if data["record_type"] != "Detection":
             raise ContractError(f"record_type must be Detection, got {data['record_type']!r}")
         kind = data["kind"]

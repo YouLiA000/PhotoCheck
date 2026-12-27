@@ -160,7 +160,8 @@ def _method_for_item(
     detection_by_id: Mapping[str, Mapping[str, Any]],
 ) -> str:
     finding = detection_by_id.get(item.get("finding_id"))
-    if finding is not None and finding["kind"] in {"qr", "face"}:
+    if finding is not None and (finding["kind"] in {"qr", "face"}
+                                or finding["subtype"] in {"bank_card", "otp", "password"}):
         return "solid"
     return str(item["method"])
 

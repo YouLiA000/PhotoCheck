@@ -27,6 +27,7 @@ from . import face as face_det
 from . import ocr as ocr_det
 from . import qr as qr_det
 from .entities import blocks_to_detections
+from .fields import detect_fields
 from .standin_loader import describe, load_working_image
 
 __all__ = ["ALL_KINDS", "AnalysisResult", "RegionProbe", "analyze", "probe_region", "detector_status"]
@@ -141,12 +142,13 @@ def analyze(
     image_id = descriptor.image_id
 
     detections: list[Detection] = []
+    blocks = []
+    hits = []
 
     if "text" in kinds:
         started = time.perf_counter()
         try:
             blocks = ocr_det.detect_text_blocks(pil, cfg=cfg.ocr)
-            detections.extend(blocks_to_detections(blocks, image_id, cfg=cfg.ocr, store=store))
         except ocr_det.DetectorUnavailable as exc:
             warnings.append(f"OCR unavailable, skipped: {type(exc).__name__}")
         except Exception as exc:  # noqa: BLE001 - one detector must not break the run
@@ -161,6 +163,21 @@ def analyze(
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"QR detection failed, skipped: {type(exc).__name__}")
         timings["qr"] = round((time.perf_counter() - started) * 1000, 1)
+
+    if blocks:
+        started = time.perf_counter()
+        fields, occupied = [], {}
+        try:
+            fields, occupied = detect_fields(blocks, image_id, hits)
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"OCR field matching failed, skipped: {type(exc).__name__}")
+        try:
+            legacy = blocks_to_detections(blocks, image_id, cfg=cfg.ocr, store=store, occupied=occupied)
+            detections[:0] = legacy
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"OCR failed, skipped: {type(exc).__name__}")
+        detections.extend(fields)
+        timings["text"] = round(timings["text"] + (time.perf_counter() - started) * 1000, 1)
 
     if "face" in kinds:
         started = time.perf_counter()

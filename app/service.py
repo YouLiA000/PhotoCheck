@@ -39,6 +39,7 @@ if str(VENDOR) not in sys.path:
 from photocheck.contract import build_redaction_plan  # noqa: E402
 from photocheck.core import find_bundled_exiftool, ingest_image, process_and_export  # noqa: E402
 from photocheck.core.full_recheck import IOU_MATCH_THRESHOLD  # noqa: E402
+from photocheck.core.redaction import expand_bbox  # noqa: E402
 from photocheck.detectors import analyze_a  # noqa: E402
 
 SAMPLES_DIR = APP_ROOT / "samples"
@@ -421,6 +422,14 @@ def save_upload(filename: str, payload: bytes) -> str:
 # --------------------------------------------------------------------------
 
 
+FIELD_NAMES = {
+    "contact_name": "姓名", "postal_address": "地址或门牌", "email": "邮箱",
+    "wechat": "微信号", "qq": "QQ 号", "bank_card": "银行卡号", "otp": "验证码",
+    "password": "密码或口令", "tracking": "快递单号", "barcode_text": "条码下方号码",
+    "qr_code": "一维条码",
+}
+
+
 def _public_detection(item: dict[str, Any]) -> dict[str, Any]:
     """给前端的精简视图：只要画框和列表需要的字段。
 
@@ -436,6 +445,10 @@ def _public_detection(item: dict[str, Any]) -> dict[str, Any]:
         "risk": item.get("risk"),
         "bbox": item.get("bbox"),
         "masked_preview": details.get("masked_preview"),
+        "field_label": FIELD_NAMES.get(item["subtype"]),
+        "basis": details.get("basis"),
+        "needs_review": (details.get("needs_review", False)
+                         or (item["subtype"] == "qr_code" and details.get("decodable") is False)),
         "idcard_check": details.get("idcard_check"),
         "safe_domain": details.get("safe_domain"),
         "safe_ssid": details.get("safe_ssid"),
@@ -561,7 +574,7 @@ def _union(a: list[int], b: list[int]) -> list[int]:
 
 
 def _prepare_redaction_boxes(
-    detections: list[dict[str, Any]], width: int, height: int
+    detections: list[dict[str, Any]], width: int, height: int, selected_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """在构造计划之前调整检测框：**合并被拆开的同一个值**，再统一外扩几个像素。
 
@@ -573,12 +586,8 @@ def _prepare_redaction_boxes(
     独立整体目标，相邻两个码不能合成一个框，否则只遮盖/保留其中一枚时会连
     另一枚一起误遮，也会让整图重扫把主动保留的码判成计划外发现。
 
-    文字合并判据只用两条，都偏保守：
-      1. 同 subtype 且 **掩码完全相同** —— 同一个值被读了两次；
-      2. 同 subtype 且竖直重叠 ≥50%、水平间隙 ≤ 0.6 倍行高 —— 一个 token 被切开。
-    两条都不满足就不动，避免把同一行上两个**不同**的号码粘成一个。
-
-    外扩是为了盖住框边缘的半个笔画；宁可多盖一点，隐私工具不存在"盖太多"。
+    只考虑勾选的同类手机和证件碎片。新字段均为固定掩码，不能用来判断相同内容。
+    保留文字沿用原坐标，便于整图重扫时匹配。二维码保留原有探测余量。
     """
     boxes = [list(d["bbox"]) for d in detections if d.get("bbox")]
     index_map = [i for i, d in enumerate(detections) if d.get("bbox")]
@@ -598,10 +607,14 @@ def _prepare_redaction_boxes(
     for i in range(len(index_map)):
         di = detections[index_map[i]]
         ci = boxes[i]
-        if di.get("kind") != "text":
+        if di.get("subtype") not in {"phone", "idcard"}:
+            continue
+        if selected_ids is not None and di["id"] not in selected_ids:
             continue
         for j in range(i + 1, len(index_map)):
             dj = detections[index_map[j]]
+            if selected_ids is not None and dj["id"] not in selected_ids:
+                continue
             cj = boxes[j]
             if di["kind"] != dj["kind"] or di["subtype"] != dj["subtype"]:
                 continue
@@ -609,10 +622,14 @@ def _prepare_redaction_boxes(
                 continue
             mask_i = (di.get("details") or {}).get("masked_preview")
             mask_j = (dj.get("details") or {}).get("masked_preview")
-            if mask_i and mask_i == mask_j:
+            gap = _horizontal_gap(ci, cj)
+            height_min = min(ci[3], cj[3])
+            if mask_i and mask_i == mask_j and gap <= 2 * height_min:
                 union(i, j)
                 continue
-            if _horizontal_gap(ci, cj) <= 0.6 * min(ci[3], cj[3]):
+            if gap <= 0.6 * height_min and not all(
+                mask and "*" in mask and not mask.endswith("*") for mask in (mask_i, mask_j)
+            ):
                 union(i, j)
 
     clusters: dict[int, list[int]] = {}
@@ -621,6 +638,9 @@ def _prepare_redaction_boxes(
 
     adjusted = [dict(d) for d in detections]
     for members in clusters.values():
+        first = detections[index_map[members[0]]]
+        if selected_ids is not None and first["kind"] == "text" and first["id"] not in selected_ids:
+            continue
         merged = boxes[members[0]]
         for m in members[1:]:
             merged = _union(merged, boxes[m])
@@ -634,6 +654,20 @@ def _prepare_redaction_boxes(
         for m in members:
             adjusted[index_map[m]]["bbox"] = final
     return adjusted
+
+
+def _check_retained_text(detections, chosen, size):
+    """Compare the final, padded raster areas against the original retained boxes."""
+    rows = list(enumerate((d for d in detections if d.get("bbox")), start=1))
+    retained = [(n, d["bbox"]) for n, d in rows if d["id"] not in chosen
+                and (d["kind"] == "text" or d["subtype"] == "qr_code")]
+    for n, item in rows:
+        if item["id"] not in chosen:
+            continue
+        area = expand_bbox(item["bbox"], size)
+        for other, box in retained:
+            if _overlap_ratio(box, area) > 0.10:
+                raise ValueError(f"第 {n} 项遮盖范围与保留的第 {other} 项重叠，请调整选择或改用手动补框")
 
 
 def _overlap_ratio(a: list[int], b: list[int]) -> float:
@@ -788,14 +822,13 @@ def process(
     detections = copy.deepcopy(list(analysis.detections))
     path = analysis.path
 
-    # 构造计划前先合并「同一个值被拆成的两个框」并外扩几个像素。
-    # 不这么做的话，两个框之间会留一条缝，缝里就是没盖住的数字（见函数注释）。
-    detections = _prepare_redaction_boxes(detections, descriptor["width"], descriptor["height"])
-
     actionable = {d["id"] for d in detections if d["kind"] != "meta"}
     chosen = set(selected_ids)
     if not chosen <= actionable:
         raise ValueError("选择的项目不属于本次检测，请重新检测")
+    size = descriptor["width"], descriptor["height"]
+    detections = _prepare_redaction_boxes(detections, *size, selected_ids=chosen)
+    _check_retained_text(detections, chosen, size)
 
     manual_regions = []
     for index, box in enumerate(manual_boxes or [], start=1):
@@ -877,9 +910,15 @@ def _complete_export(analysis, plan, decisions, detections, result, output, star
     verification = result.verification or {}
     verified = (_EXIFTOOL is not None
                 and getattr(result, "metadata_verified_sha256", None) == result.export.output_sha256)
+    actions = {d["finding_id"]: d["action"] for d in decisions}
     report = {
         "analysis_id": analysis.id,
         "metadata": metadata_review.comparison(analysis.metadata_categories, verified),
+        "fields": [
+            {"id": item["id"], "subtype": item["subtype"], "bbox": list(item["bbox"]),
+             "action": actions[item["id"]], "needs_review": _public_detection(item)["needs_review"]}
+            for item in analysis.detections if item["subtype"] in FIELD_NAMES
+        ],
         "region_state": verification.get("disposal_state"),
         "checks": verification.get("checks", []),
         "residuals": verification.get("residuals", []),
@@ -941,7 +980,7 @@ def _write_reports(out_dir: Path, report: dict[str, Any], descriptor: dict[str, 
         "disposal_state", "checks", "residuals", "full_recheck", "export",
         "plan_items", "plan_regions", "decisions", "manual_regions", "plan_revision",
         "elapsed_ms", "warnings", "qr_probe_status", "undecoded_qr", "exiftool",
-        "region_state", "delivery", "metadata",
+        "region_state", "delivery", "metadata", "fields",
     )
     payload = {key: report[key] for key in fields if key in report}
     payload["image"] = {
@@ -975,13 +1014,16 @@ def _write_reports(out_dir: Path, report: dict[str, Any], descriptor: dict[str, 
         f"  区域 {payload['plan_items']} 个"
         f"（擦 {payload['decisions']['redact']} 项 / 留 {payload['decisions']['retain']} 项）",
         f"  手动补框 {payload['manual_regions']} 个",
+        *[f"  {FIELD_NAMES[row['subtype']]}　{'遮盖' if row['action'] == 'redact' else '保留'}"
+          f"　原图位置 {row['bbox']}" + ("　待判断" if row["needs_review"] else "")
+          for row in payload.get("fields", [])],
         "",
         *metadata_review.text_lines(payload.get("metadata", {})),
         "",
         "逐区域复检",
         "-" * 40,
     ]
-    method_label = {"a_ocr_probe": "文字复检", "a_qr_probe": "二维码复检",
+    method_label = {"a_ocr_probe": "文字复检", "a_qr_probe": "码区复检",
                     "a_face_probe": "人脸复检", "solid_black_region": "纯色块复核",
                     "solid_black_region_structural_only": "纯色块结构复核（语义未验证）",
                     "semantic_verifier_pending": "语义待确认"}

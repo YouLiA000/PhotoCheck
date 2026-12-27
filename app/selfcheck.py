@@ -29,6 +29,32 @@ def require(condition, message: str) -> None:
         raise CheckFailure(message)
 
 
+def barcode_probe():
+    """Synthetic Code 128, set C, pairs 01..08, modulo-103 check digit 0."""
+    from PIL import Image, ImageDraw
+
+    widths = ("211232", "222122", "222221", "121223", "121322", "131222",
+              "122213", "122312", "132212", "212222", "2331112")
+    image = Image.new("RGB", (453, 136), "white")
+    draw = ImageDraw.Draw(image)
+    x = 42
+    for index, width in enumerate("".join(widths)):
+        end = x + 3 * int(width)
+        if index % 2 == 0:
+            draw.rectangle((x, 18, end - 1, 117), fill="black")
+        x = end
+    return image
+
+
+def check_barcode() -> None:
+    from photocheck.detectors.a_engine.core.detect.qr import detect_qr
+
+    expected = "".join(f"{i:02d}" for i in range(1, 9))
+    require(any(h.symbology == "CODE128" and h.payload == expected
+                for h in detect_qr(barcode_probe())), "Code 128 decoding failed.")
+    print("[OK] Code 128 decode")
+
+
 def check_runtime(service) -> None:
     if service.WORK.resolve() != (ROOT / "work").resolve():
         print("[WARN] work/ is not writable. Using system temp. Extract to a writable folder.")
@@ -38,6 +64,7 @@ def check_runtime(service) -> None:
         print(f"[OK] {key} detector")
     require(detectors.get("qr_backend") == "pyzbar",
             "Barcode support degraded. Check pyzbar and MSVCR120.dll.")
+    check_barcode()
     tool = service.exiftool_path()
     require(tool and tool.is_file(), "ExifTool missing. Restore the complete exiftool folder.")
     try:

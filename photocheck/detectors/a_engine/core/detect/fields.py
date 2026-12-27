@@ -1,0 +1,180 @@
+"""Match everyday fields on existing OCR lines. Raw values never leave this module."""
+
+from __future__ import annotations
+
+import re
+from typing import Sequence
+
+from ..contract import FIELD_RISK, Detection
+from .entities import _slice_box, find_entities
+from .ocr import TextBlock
+from .qr import QRHit
+
+# Preserve indices into the original line, including full-width punctuation.
+_WIDTH = {c: c - 0xFEE0 for c in range(0xFF01, 0xFF5F)}
+_LABEL = re.compile(
+    r"(?P<contact_name>收件人|寄件人|发件人|收货人|联系人|姓名|收方姓名|寄方姓名)"
+    r"|(?P<postal_address>(?:收货|寄件|收件|公司|工作|家庭|联系|详细|通讯)?地址|住址|门牌号)"
+    r"|(?P<wechat>微信(?:号|ID)|微信(?=\s*:))|(?P<qq>QQ(?:号码|号)?(?!群))"
+    r"|(?P<otp>(?:短信|邮箱|登录|动态)?验证码|动态码)"
+    r"|(?P<password>(?:登录|初始|临时|支付|查询|WiFi)?密码|口令)"
+    r"|(?P<tracking>快递单号|物流单号|运单号|运单编号)"
+    r"|(?P<bank_card>银行卡(?:号码|号)?|信用卡号|借记卡号|(?<![保社门])卡号)"
+    r"|(?P<stop>取件码|倒计时|(?:联系|移动|固定)?(?:手机号?|电话)|联系方式|身份证号?|证件号|订单(?:编号|号)?|"
+    r"交易号|流水号|编号|金额|日期|时间|备注|邮编|车次|邮箱|[;|。\n])", re.I,
+)
+_SEPARATOR = re.compile(r"[\s:=】]*(?:为|是)?[\s:=【]*")
+_RULES = {
+    "contact_name": re.compile(r"[\u3400-\u9fff]{2,5}(?![\u3400-\u9fff])"),
+    "postal_address": re.compile(r"[^;|。\n]{2,100}"),
+    "wechat": re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{5,19}(?![a-zA-Z0-9_@.-])"),
+    "qq": re.compile(r"[1-9][0-9]{4,11}(?![0-9a-zA-Z@人])"),
+    "otp": re.compile(r"[0-9]{4,8}(?![0-9a-zA-Z:/.-]|\s*(?:秒|分|年|元))"),
+    "password": re.compile(r"[!-~]{4,64}(?![!-~])"),
+    "tracking": re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{7,29}(?![A-Za-z0-9-])"),
+}
+_EMAIL = re.compile(
+    r"(?<![a-zA-Z0-9_+./-])[a-zA-Z0-9_+-]+(?:\.[a-zA-Z0-9_+-]+)*"
+    r"@(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24}(?![a-zA-Z0-9_-])"
+)
+_CARD = re.compile(r"(?<![0-9A-Za-z])[1-9](?:[ -]?[0-9]){12,18}(?![ -]?[0-9]|[A-Za-z])")
+_ADDRESS = re.compile(r"省|市|区|县|乡|镇|村|街|路|道|巷|弄|号|栋|幢|楼|层|单元|室|大厦|园区")
+_PHONE = re.compile(r"1[3-9](?:[ -]?[0-9]){9}")
+
+
+def _luhn(digits: str) -> bool:
+    total = 0
+    for index, digit in enumerate(reversed(digits)):
+        n = int(digit) * (2 if index % 2 else 1)
+        total += n - 9 if n > 9 else n
+    return total % 10 == 0
+
+
+def _neighbor(blocks: Sequence[TextBlock], i: int, *, below_only: bool = False) -> int | None:
+    """The closest cell is a boundary even when its content fails to match."""
+    x, y, w, h = blocks[i].bbox
+    options = []
+    for j, other in enumerate(blocks):
+        a, b, _, height = other.bbox
+        if i == j or not h / 2 <= height <= h * 2:
+            continue
+        if not below_only and abs(y - b) < h / 2 and -h / 3 <= a - x - w <= 4 * h:
+            options.append((0, a, j))
+        elif h * 0.65 < b - y <= 2.3 * h and abs(a - x) <= 1.6 * h:
+            options.append((1, b + abs(a - x), j))
+    return min(options)[2] if options else None
+
+
+def _value_end(kind: str, value: str, label: str) -> int:
+    match = _RULES[kind].match(value)
+    if not match:
+        return 0
+    part = match[0]
+    if kind == "contact_name" and re.search(r"公司|企业|大学|医院|公园|路口|广场|站点|请|填写|未知|保密|联系", part):
+        return 0
+    if kind == "password" and (re.search(r"\*{2,}", part) or set(part) <= set("*.-_")):
+        return 0
+    if kind == "tracking" and not re.search("[0-9]", part):
+        return 0
+    if kind == "postal_address":
+        part = _PHONE.split(part)[0].rstrip(" ,，")
+        if not _ADDRESS.search(part) and not (label == "门牌号" and re.fullmatch(r"[A-Za-z0-9-]{2,12}", part)):
+            return 0
+        if re.search(r"请填写|请输入|地址簿|https?://", part):
+            return 0
+    return len(part)
+
+
+def _printed_code(block: TextBlock, line: str, hit: QRHit) -> tuple[int, int] | None:
+    if not hit.decodable or not hit.payload or hit.symbology.upper() == "QRCODE":
+        return None
+    x, y, w, h = hit.bbox
+    a, b, width, height = block.bbox
+    if not (x <= a + width / 2 <= x + w and -height <= b - y - h <= 2 * height):
+        return None
+    compact = line.replace(" ", "").strip("*")
+    if compact == hit.payload and re.fullmatch(r"[0-9A-Za-z.-]{3,48}", compact):
+        return 0, len(line)
+    return None
+
+
+def detect_fields(blocks: Sequence[TextBlock], image_id: str, codes: Sequence[QRHit]):
+    """Return safe records and occupied half-open spans for the legacy recognizer."""
+    lines = [b.text.translate(_WIDTH) for b in blocks]
+    labels = [list(_LABEL.finditer(line)) for line in lines]
+    spans: dict[int, list[tuple[int, int]]] = {}
+    found: list[Detection] = []
+
+    def add(i: int, start: int, end: int, kind: str, basis: str, weak: bool = False) -> bool:
+        occupied = spans.setdefault(i, [])
+        if any(start < right and left < end for left, right in occupied):
+            return False
+        block = blocks[i]
+        occupied.append((start, end))
+        # OCR can normalize a full-width colon to half-width. Include the
+        # separator in the box so the first narrow glyph is not left exposed.
+        left = start - 1 if start and lines[i][start - 1] in ":= " else start
+        found.append(Detection(
+            id=f"det-{kind}-{len(found) + 1:03d}", image_id=image_id, kind="text",
+            subtype=kind, bbox=_slice_box(block, left, end - 1, weighted=True),
+            detector_score=round(float(block.score), 4), risk=FIELD_RISK[kind],
+            details={"masked_preview": "****", "basis": basis,
+                     "needs_review": bool(weak or block.score < 0.8)},
+        ))
+        return True
+
+    for i, line in enumerate(lines):
+        for code in codes:
+            pair = _printed_code(blocks[i], line, code)
+            if pair:
+                add(i, *pair, "barcode_text", "barcode")
+
+    for i, tags in enumerate(labels):
+        for index, tag in enumerate(tags):
+            kind = tag.lastgroup
+            if kind == "stop":
+                continue
+            j = i
+            stop = tags[index + 1].start() if index + 1 < len(tags) else len(lines[i])
+            start = _SEPARATOR.match(lines[i], tag.end(), stop).end()
+            if start == stop:
+                if index + 1 < len(tags):
+                    continue
+                j = _neighbor(blocks, i)
+                if j is None:
+                    continue
+                if blocks[j].bbox[1] - blocks[i].bbox[1] > blocks[i].bbox[3] / 2 and (
+                    labels[j] or ":" in lines[j]
+                ):
+                    continue
+                stop = labels[j][0].start() if labels[j] else len(lines[j])
+                start = _SEPARATOR.match(lines[j], 0, stop).end()
+            value = lines[j][start:stop]
+            if kind == "bank_card":
+                card = _CARD.match(value)
+                if card:
+                    valid = _luhn(re.sub("[ -]", "", card[0]))
+                    add(j, start, start + card.end(), kind, "checksum" if valid else "label", not valid)
+                continue
+            length = _value_end(kind, value, tag[0])
+            if not length or not add(j, start, start + length, kind, "label", blocks[i].score < 0.8):
+                continue
+            if kind == "postal_address" and stop == len(lines[j]):
+                for _ in range(2):
+                    j = _neighbor(blocks, j, below_only=True)
+                    if j is None or labels[j] or not re.search(r"[0-9一二三四五六七八九十]+[号栋幢楼层室单]|路|街|巷", lines[j]):
+                        break
+                    length = _value_end(kind, lines[j], "")
+                    if not length or not add(j, 0, length, kind, "continuation"):
+                        break
+
+    for i, line in enumerate(lines):
+        for match in _EMAIL.finditer(line):
+            add(i, *match.span(), "email", "format")
+        for match in _CARD.finditer(line):
+            if labels[i] or re.search(r"[*•￥¥]", line):
+                continue
+            digits = re.sub("[ -]", "", match[0])
+            if _luhn(digits) and not find_entities(match[0]):
+                add(i, *match.span(), "bank_card", "checksum", True)
+    return found, spans

@@ -49,6 +49,9 @@ def decide(report: dict[str, Any], image_id: str, verification: dict) -> dict[st
         reasons.append("发现计划外二维码或未遮盖的码区，请补框后重新生成")
     elif report["qr_probe_status"] != "completed" or report["undecoded_qr"] != []:
         reasons.append("二维码形状检查未完成，请重新生成")
+    if any(hit.get("contract_version") == "photocheck/v4.1" for hit in hits or []):
+        state = "failed"
+        reasons.append("整图重扫发现计划外敏感字段，请核对位置并补框后重新生成")
     if not report["exiftool"]:
         reasons.append("请恢复 ExifTool 后重新生成")
     else:
@@ -71,6 +74,8 @@ def decide(report: dict[str, Any], image_id: str, verification: dict) -> dict[st
         state = "pending"
     if report["decisions"]["retain"]:
         reasons.append("有主动保留的内容")
+    if any(row["action"] == "retain" and row["needs_review"] for row in report.get("fields", [])):
+        reasons.append("仍有待判断的字段或条码未遮盖，请核对原图和副本")
     mode = "blocked" if blocked else "confirm" if reasons else "ready"
     return {"disposal_state": state, "delivery": {"mode": mode, "reasons": reasons}}
 

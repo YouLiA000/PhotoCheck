@@ -188,7 +188,7 @@ def find_entities(text: str) -> list[EntityMatch]:
     return found
 
 
-def _slice_box(block: TextBlock, start: int, end: int) -> BBox:
+def _slice_box(block: TextBlock, start: int, end: int, *, weighted: bool = False) -> BBox:
     """Convert a character span inside a block into a pixel box.
 
     OCR only returns the whole line box, so the span is split proportionally by
@@ -200,8 +200,15 @@ def _slice_box(block: TextBlock, start: int, end: int) -> BBox:
     n = max(1, len(block.text))
     start = max(0, min(start, n - 1))
     end = max(start, min(end, n - 1))
+    right = end + 1
+    if weighted:
+        # A Chinese label next to ASCII digits occupies about twice as much space.
+        units = [0]
+        for char in block.text:
+            units.append(units[-1] + (1 if char.isascii() else 2))
+        start, right, n = units[start], units[right], units[-1]
     x0 = x + int(round(start / n * w))
-    x1 = x + int(round((end + 1) / n * w))
+    x1 = x + int(round(right / n * w))
     x0 = max(x, min(x0, x + w - 1))
     x1 = max(x0 + 1, min(x1, x + w))
     return (x0, y, x1 - x0, h)
@@ -210,7 +217,7 @@ def _slice_box(block: TextBlock, start: int, end: int) -> BBox:
 def _near_context(block: TextBlock, blocks: Sequence[TextBlock], keywords: Sequence[str]) -> bool:
     if any(k in block.text for k in keywords):
         return True
-    bx, by, bh = block.bbox[0], block.bbox[1], block.bbox[3]
+    by, bh = block.bbox[1], block.bbox[3]
     reach = 2.5 * bh  # about one line above and below
     for other in blocks:
         if other is block:
@@ -231,6 +238,7 @@ def blocks_to_detections(
     cfg: OcrConfig | None = None,
     store: SecretStore | None = None,
     require_idcard_context: bool | None = None,
+    occupied: dict[int, list[tuple[int, int]]] | None = None,
 ) -> list[Detection]:
     """K-03 text blocks -> K-04 Detections (kind=text).
 
@@ -243,7 +251,7 @@ def blocks_to_detections(
     counters = {"phone": 0, "idcard": 0}
     detections: list[Detection] = []
 
-    for block in blocks:
+    for index, block in enumerate(blocks):
         # OCR can emit the same line twice inside one block. Real case
         # (real-001.jpg): '地址：上海市...收件人：张三139-1234-5678收件人：张三139-1234-5678'
         # - one block, the person line repeated. Both occurrences match the phone
@@ -257,6 +265,8 @@ def blocks_to_detections(
         # must stay, that is not a duplicate).
         seen_in_block: set[tuple[str, str]] = set()
         for ent in find_entities(block.text):
+            if occupied and any(ent.start >= s and ent.end < e for s, e in occupied.get(index, ())):
+                continue
             key = (ent.subtype, ent.value)
             if key in seen_in_block:
                 continue

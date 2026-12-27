@@ -20,6 +20,23 @@
 | `RedactionPlan` | B（K-08） | 每个 redact 决定对应且只对应一个区域；手动补框 `finding_id=null`；二维码必须 `solid` |
 | `VerificationReport` | B（K-09） | 必须绑定 `plan_revision`；`disposal_state` 由 checks 推出来，不能手写 |
 
+## v4.1 文字发现扩展
+
+旧记录沿用 `photocheck/v4`。同一图片可以包含两种版本的 Detection，只有以下文字类别使用 `photocheck/v4.1`。处理混合记录时按每条记录的版本校验。仅支持 v4 的旧程序需要先升级校验器才能读新类别。
+
+| 子类 | 内容 |
+|---|---|
+| `contact_name`、`postal_address` | 姓名、地址或门牌 |
+| `email`、`wechat`、`qq` | 邮箱、微信号、QQ 号 |
+| `bank_card`、`otp`、`password` | 银行卡号、验证码、密码或口令。遮盖时必须为 `solid` |
+| `tracking`、`barcode_text` | 快递单号、与已解码的一维条码对应的印刷文字 |
+
+`details` 三个必填键为 `masked_preview`（固定为 `****`）、`needs_review`（布尔值）和 `basis`。
+`basis` 限定为 `label`（标签）、`format`（格式）、`checksum`（校验位相符）、`barcode`（码下文字一致）或 `continuation`（地址续行）。禁止加入原文、后四位或自由描述。
+
+一维码区域继续使用 v4 的 `qr_code`。`decodable=false` 表示仅有条纹形状依据，不能由此推断码值或用途。
+决定、计划和复检报告继续使用 v4。应用交付报告的 `fields` 数组按项记录原图位置与选择，实际遮盖框见 `plan_regions`，写入像素时仍有额外边缘余量。
+
 ## 怎么用
 
 ```bash

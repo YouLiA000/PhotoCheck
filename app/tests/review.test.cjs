@@ -273,6 +273,31 @@ test('evidence labels describe only the detector actually used', () => {
   assert.equal(context.evidenceLabel({evidence:'unknown'}), '');
 });
 
+test('weak fields start retained and carry an explanation without their contents', () => {
+  const {context} = reviewContext();
+  const fields = [{id: 'a', needs_review: true, basis: 'checksum', field_label: '银行卡号'},
+    {id: 'b', basis: 'label'}, {id: 'c', subtype: 'phone'}];
+  const selected = context.initialSelection(fields);
+  assert.deepEqual([...selected], ['b', 'c']);
+  assert.match(context.fieldNotes(fields, selected).join(''), /1 项待判断/);
+  assert.match(context.evidenceLabel(fields[0]), /校验位/);
+  assert.equal(context.subtypeLabel(fields[0]), '银行卡号');
+  selected.add('a');
+  assert.equal(context.fieldNotes(fields, selected).length, 0);
+});
+
+test('barcode reminder tracks which printed copy was left visible', () => {
+  const {context} = reviewContext();
+  const pair = [{id:'a', subtype:'qr_code', bbox:[10, 10, 200, 50]},
+    {id:'b', subtype:'barcode_text', bbox:[50, 70, 120, 20]},
+    {id:'c', subtype:'qr_code', bbox:[310, 10, 200, 50]}];
+  for (const side of ['a','b']) {
+    assert.match(context.fieldNotes(pair, new Set([side])).join(''), /只遮盖了一处/);
+  }
+  assert.doesNotMatch(context.fieldNotes(pair, new Set(['a','b'])).join(''), /只遮盖了一处/);
+  assert.match(context.evidenceLabel({subtype:'qr_code', decodable:false}), /未能解码/);
+});
+
 function batchContext() {
   const env = reviewContext({realDownload: true});
   env.rows = vm.runInContext(`
