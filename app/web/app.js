@@ -977,10 +977,11 @@ function init() {
   });
 
   $('#method').addEventListener('change', (e) => {
+    const solidNote = '人脸、码区、票据编号、护照号、驾驶证号、学号、银行卡号、密码和验证码始终实心遮盖。';
     const notes = {
       solid: '纯色块：整块覆盖，仍需检查覆盖范围。',
-      mosaic: '人脸、码区、票据编号、证件号、学号、银行卡号、密码和验证码始终实心遮盖。',
-      blur: '人脸、码区、票据编号、证件号、学号、银行卡号、密码和验证码始终实心遮盖。',
+      mosaic: solidNote,
+      blur: solidNote,
     };
     state.method = e.target.value;
     state.methodNote = notes[e.target.value] || '';
