@@ -5,22 +5,29 @@ from __future__ import annotations
 import re
 from typing import Sequence
 
-from ..contract import FIELD_RISK, Detection
+from ..contract import FIELD_RISK, TRAVEL_RISK, Detection
+from . import travel
 from .entities import _slice_box, find_entities
 from .ocr import TextBlock
 from .qr import QRHit
 
 # Preserve indices into the original line, including full-width punctuation.
 _WIDTH = {c: c - 0xFEE0 for c in range(0xFF01, 0xFF5F)}
+_PASSWORD = re.compile(r"(?:登录|初始|临时|支付|查询|WiFi)?密码|口令", re.I)
+_PASSWORD_PREFIX = re.compile(r"[\s】]*(?:为|是)?\s*[:=]?[\s【]*")
+_PASSWORD_RUN = re.compile(r"[!-~]{4,}")
 _LABEL = re.compile(
-    r"(?P<contact_name>收件人|寄件人|发件人|收货人|联系人|姓名|收方姓名|寄方姓名)"
+    travel.LABELS
+    + r"|(?P<contact_name>收件人|寄件人|发件人|收货人|联系人|姓名|收方姓名|寄方姓名)"
     r"|(?P<postal_address>(?:收货|寄件|收件|公司|工作|家庭|联系|详细|通讯)?地址|住址|门牌号)"
-    r"|(?P<wechat>微信(?:号|ID)|微信(?=\s*:))|(?P<qq>QQ(?:号码|号)?(?!群))"
+    r"|(?P<wechat>微信(?:号|ID)|微信(?=\s*:))"
+    # OCR can join a phone number and an explicit QQ label. Bare QQ may be part of a booking code.
+    r"|(?P<qq>(?<![A-Z])QQ号码?(?!群|[A-Z])|(?<![A-Z0-9])QQ(?!号|群|[A-Z]))"
     r"|(?P<otp>(?:短信|邮箱|登录|动态)?验证码|动态码)"
-    r"|(?P<password>(?:登录|初始|临时|支付|查询|WiFi)?密码|口令)"
+    rf"|(?P<password>{_PASSWORD.pattern})"
     r"|(?P<tracking>快递单号|物流单号|运单号|运单编号)"
     r"|(?P<bank_card>银行卡(?:号码|号)?|信用卡号|借记卡号|(?<![保社门])卡号)"
-    r"|(?P<stop>取件码|倒计时|(?:联系|移动|固定)?(?:手机号?|电话)|联系方式|身份证号?|证件号|订单(?:编号|号)?|"
+    r"|(?P<stop>取件码|倒计时|(?:联系|移动|固定)?(?:手机号?|电话)|联系方式|身份证号?|证件号|订单|"
     r"交易号|流水号|编号|金额|日期|时间|备注|邮编|车次|邮箱|[;|。\n])", re.I,
 )
 _SEPARATOR = re.compile(r"[\s:=】]*(?:为|是)?[\s:=【]*")
@@ -30,7 +37,6 @@ _RULES = {
     "wechat": re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{5,19}(?![a-zA-Z0-9_@.-])"),
     "qq": re.compile(r"[1-9][0-9]{4,11}(?![0-9a-zA-Z@人])"),
     "otp": re.compile(r"[0-9]{4,8}(?![0-9a-zA-Z:/.-]|\s*(?:秒|分|年|元))"),
-    "password": re.compile(r"[!-~]{4,64}(?![!-~])"),
     "tracking": re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{7,29}(?![A-Za-z0-9-])"),
 }
 _EMAIL = re.compile(
@@ -65,14 +71,46 @@ def _neighbor(blocks: Sequence[TextBlock], i: int, *, below_only: bool = False) 
     return min(options)[2] if options else None
 
 
+def _password_spans(blocks: Sequence[TextBlock], lines: list[str]):
+    """Reserve a complete printable token before looking for any field boundaries.
+
+    In particular, ';', '|', 'QQ' and apparent labels inside the token may all
+    be literal password characters. Send only offsets and a review flag onward.
+    """
+    for i, line in enumerate(lines):
+        for tag in _PASSWORD.finditer(line):
+            j = i
+            start = _PASSWORD_PREFIX.match(line, tag.end()).end()
+            if start == len(line):
+                j = _neighbor(blocks, i)
+                if j is None:
+                    continue
+                start = _PASSWORD_PREFIX.match(lines[j]).end()
+                if (_LABEL.match(lines[j], start) and re.match(r"[A-Za-z ]+[:=]", lines[j][start:])
+                        and not lines[j][start:].upper().startswith("QQ")):
+                    continue
+            token = _PASSWORD_RUN.match(lines[j], start)
+            if not token or set(token[0]) <= set("*.-_"):
+                continue
+            # A mask in an adjacent account must not discard a preceding password.
+            # Keep the whole run for review: the separator may itself be part of the password.
+            mask_at = token[0].find("**")
+            # Require at least four password characters before the separator.
+            if mask_at >= 0 and not re.search(r"[;|]|QQ[:=]", token[0][4:mask_at], re.I):
+                continue
+            ambiguous = (mask_at >= 0 or len(token[0]) > 64
+                         or re.search(r"[;|].*[:=]|QQ[:=]|[;|]$", token[0], re.I)
+                         or token.end() < len(lines[j]) and not lines[j][token.end()].isspace()
+                         and not _LABEL.match(lines[j], token.end()))
+            yield j, start, token.end(), bool(ambiguous or blocks[i].score < 0.8)
+
+
 def _value_end(kind: str, value: str, label: str) -> int:
     match = _RULES[kind].match(value)
     if not match:
         return 0
     part = match[0]
     if kind == "contact_name" and re.search(r"公司|企业|大学|医院|公园|路口|广场|站点|请|填写|未知|保密|联系", part):
-        return 0
-    if kind == "password" and (re.search(r"\*{2,}", part) or set(part) <= set("*.-_")):
         return 0
     if kind == "tracking" and not re.search("[0-9]", part):
         return 0
@@ -101,7 +139,6 @@ def _printed_code(block: TextBlock, line: str, hit: QRHit) -> tuple[int, int] | 
 def detect_fields(blocks: Sequence[TextBlock], image_id: str, codes: Sequence[QRHit]):
     """Return safe records and occupied half-open spans for the legacy recognizer."""
     lines = [b.text.translate(_WIDTH) for b in blocks]
-    labels = [list(_LABEL.finditer(line)) for line in lines]
     spans: dict[int, list[tuple[int, int]]] = {}
     found: list[Detection] = []
 
@@ -123,6 +160,13 @@ def detect_fields(blocks: Sequence[TextBlock], image_id: str, codes: Sequence[QR
         ))
         return True
 
+    for i, start, end, weak in _password_spans(blocks, lines):
+        add(i, start, end, "password", "label", weak)
+
+    labels = [[m for m in _LABEL.finditer(line)
+               if not any(a <= m.start() < b for a, b in spans.get(i, ()))]
+              for i, line in enumerate(lines)]
+    trips = travel.trip_rows(lines, blocks)
     for i, line in enumerate(lines):
         for code in codes:
             pair = _printed_code(blocks[i], line, code)
@@ -132,7 +176,7 @@ def detect_fields(blocks: Sequence[TextBlock], image_id: str, codes: Sequence[QR
     for i, tags in enumerate(labels):
         for index, tag in enumerate(tags):
             kind = tag.lastgroup
-            if kind == "stop":
+            if kind in {"stop", "travel_stop", "password"}:
                 continue
             j = i
             stop = tags[index + 1].start() if index + 1 < len(tags) else len(lines[i])
@@ -150,6 +194,10 @@ def detect_fields(blocks: Sequence[TextBlock], image_id: str, codes: Sequence[QR
                 stop = labels[j][0].start() if labels[j] else len(lines[j])
                 start = _SEPARATOR.match(lines[j], 0, stop).end()
             value = lines[j][start:stop]
+            if kind in TRAVEL_RISK:
+                for a, b in travel.labelled_values(kind, tag[0], value, i in trips):
+                    add(j, start + a, start + b, kind, "label", blocks[i].score < 0.8)
+                continue
             if kind == "bank_card":
                 card = _CARD.match(value)
                 if card:
@@ -169,6 +217,8 @@ def detect_fields(blocks: Sequence[TextBlock], image_id: str, codes: Sequence[QR
                         break
 
     for i, line in enumerate(lines):
+        for start, end in travel.plates(line):
+            add(i, start, end, "license_plate", "format")
         for match in _EMAIL.finditer(line):
             add(i, *match.span(), "email", "format")
         for match in _CARD.finditer(line):

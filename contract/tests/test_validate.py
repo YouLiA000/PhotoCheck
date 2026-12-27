@@ -96,6 +96,25 @@ class SchemaSelfCheck(unittest.TestCase):
 
 
 class StructLayer(unittest.TestCase):
+    def test_travel_fields_require_their_own_tag_and_fixed_mask(self):
+        schema = load_schema()
+        checker = _SchemaChecker(schema)
+        travel = set(schema["$defs"]["travelSubtype"]["enum"])
+        self.assertFalse(travel.intersection(schema["$defs"]["fieldSubtype"]["enum"]))
+        for subtype in travel:
+            field = {
+                "contract_version": "photocheck/v4.2", "record_type": "Detection",
+                "id": "d-1", "image_id": "demo", "kind": "text", "subtype": subtype,
+                "bbox": [2, 3, 42, 16], "evidence": "ocr_rule", "risk": 2, "detector_score": 0.9,
+                "details": {"masked_preview": "****", "basis": "label", "needs_review": False},
+            }
+            self.assertFalse(checker.validate(field))
+            self.assertTrue(validate_records(field).ok)
+            for invalid in (dict(field, contract_version="photocheck/v4.1"), dict(field, subtype="phone"),
+                            dict(field, kind="qr"), dict(field, details=dict(field["details"], raw_text="bad"))):
+                self.assertTrue(checker.validate(invalid))
+                self.assertFalse(validate_records(invalid).ok)
+
     def test_field_extension_is_strict_in_both_validators(self):
         field = {
             "contract_version": "photocheck/v4.1", "record_type": "Detection",

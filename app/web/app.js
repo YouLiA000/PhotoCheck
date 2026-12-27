@@ -282,6 +282,21 @@ function fieldNotes(items, selected) {
   const notes = [];
   const pending = items.filter(d => d.needs_review && !selected.has(d.id)).length;
   if (pending) notes.push('有 ' + pending + ' 项待判断，当前保留。请定位查看，勾选即可遮盖。');
+  if (items.some(d => d.subtype === 'password' && d.needs_review)) {
+    notes.push('密码边界不确定，请定位核对首尾字符。遮盖范围不足时请补框。');
+  } else if (items.some(d => d.subtype === 'password')) {
+    notes.push('请核对密码框首尾，留意空格、符号和换行。');
+  }
+  const ticket = items.filter(d => ['ticket_number', 'travel_order', 'booking_ref'].includes(d.subtype));
+  if (ticket.length) {
+    const others = items.filter(d => d.kind === 'qr' || d.subtype === 'barcode_text');
+    const choices = ticket.concat(others).map(d => selected.has(d.id));
+    if (choices.includes(true) && choices.includes(false)) {
+      notes.push('部分票据编号或码区仍保留。请核对重复票号、订单号和可扫码查询的信息。');
+    } else if (ticket.length > 1 || others.length) {
+      notes.push('请逐张核对票据编号、重复印刷处和码区。');
+    }
+  }
   const codes = items.filter(d => d.subtype === 'qr_code');
   if (items.some(d => d.subtype === 'barcode_text' && codes.some(code => {
     const [x, y, w, h] = code.bbox;
@@ -313,7 +328,7 @@ function reviewNote() {
   if (rep && rep.qr_probe_status !== 'completed') notes.push('二维码形状检查未完成，请重新生成副本。');
   if (rep?.full_recheck?.unplanned?.some(item => item.kind === 'qr')) {
     notes.push('整图重扫发现计划外二维码，请补框后重新生成。');
-  } else if (rep?.full_recheck?.unplanned?.some(d => d.contract_version === 'photocheck/v4.1')) {
+  } else if (rep?.full_recheck?.unplanned?.some(isExtendedField)) {
     notes.push('红色虚线标出了重扫发现的敏感字段，请核对后补框。');
   } else if (rep?.full_recheck?.unplanned_count) {
     notes.push('整图重扫发现计划外项目，请复核。');
@@ -392,7 +407,7 @@ function drawOverlay() {
     addBox(bbox, '#ea580c', true, '疑似二维码').style.pointerEvents = 'none';
   }
   for (const hit of state.result?.full_recheck?.unplanned || []) {
-    if (hit.contract_version === 'photocheck/v4.1' && hit.bbox) {
+    if (isExtendedField(hit) && hit.bbox) {
       addBox(hit.bbox, '#b91c1c', true, '重扫发现').style.pointerEvents = 'none';
     }
   }
@@ -404,6 +419,10 @@ function riskColor(risk) {
   if (risk >= 3) return '#dc2626';
   if (risk === 2) return '#d97706';
   return '#94a3b8';
+}
+
+function isExtendedField(d) {
+  return ['photocheck/v4.1', 'photocheck/v4.2'].includes(d.contract_version);
 }
 
 function subtypeLabel(d) {
@@ -466,6 +485,8 @@ function renderChecklist() {
 }
 
 function evidenceLabel(item) {
+  if (item.subtype === 'license_plate') return '文字识别 · 车牌格式';
+  if (item.subtype === 'password' && item.needs_review) return '文字识别 · 请核对密码边界';
   const reasons = {label: '字段标签与内容', format: '邮箱格式', checksum: '号码校验位相符',
     barcode: '与上方条码内容一致', continuation: '上方地址的续行'};
   if (item.basis && reasons[item.basis]) return '文字识别 · ' + reasons[item.basis];
@@ -956,10 +977,11 @@ function init() {
   });
 
   $('#method').addEventListener('change', (e) => {
+    const solidNote = '人脸、码区、票据编号、护照号、驾驶证号、学号、银行卡号、密码和验证码始终实心遮盖。';
     const notes = {
       solid: '纯色块：整块覆盖，仍需检查覆盖范围。',
-      mosaic: '人脸、码区、银行卡号、密码和验证码始终实心遮盖。',
-      blur: '人脸、码区、银行卡号、密码和验证码始终实心遮盖。',
+      mosaic: solidNote,
+      blur: solidNote,
     };
     state.method = e.target.value;
     state.methodNote = notes[e.target.value] || '';

@@ -11,6 +11,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from photocheck.contract import validate_record
+from photocheck.contract.field_policy import SOLID_FIELDS
 
 from ._pixels import clean_copy
 from .ingest import IngestedImage
@@ -161,7 +162,7 @@ def _method_for_item(
 ) -> str:
     finding = detection_by_id.get(item.get("finding_id"))
     if finding is not None and (finding["kind"] in {"qr", "face"}
-                                or finding["subtype"] in {"bank_card", "otp", "password"}):
+                                or finding["subtype"] in SOLID_FIELDS):
         return "solid"
     return str(item["method"])
 

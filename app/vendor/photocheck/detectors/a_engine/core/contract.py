@@ -32,13 +32,27 @@ CONTRACT_VERSION = "photocheck/v4"
 BBox = tuple[int, int, int, int]
 
 FIELD_VERSION = "photocheck/v4.1"
+TRAVEL_VERSION = "photocheck/v4.2"
+TRAVEL_RISK = {
+    "passenger_name": 2, "ticket_number": 2, "travel_order": 2, "booking_ref": 3,
+    "passport": 3, "driver_license": 3, "student_id": 2, "license_plate": 2, "room_number": 2,
+}
 FIELD_RISK = {
+    **TRAVEL_RISK,
     "contact_name": 2, "postal_address": 3, "email": 2, "wechat": 2, "qq": 2,
     "bank_card": 3, "otp": 3, "password": 3, "tracking": 2, "barcode_text": 2,
 }
 FIELD_BASIS = ("label", "format", "checksum", "barcode", "continuation")
 
-# Existing records retain the v4 tag. Only new text detections use v4.1.
+
+def _detection_version(subtype: str) -> str:
+    if not isinstance(subtype, str):
+        raise ContractError("expected a string subtype")
+    if subtype in TRAVEL_RISK:
+        return TRAVEL_VERSION
+    return FIELD_VERSION if subtype in FIELD_RISK else CONTRACT_VERSION
+
+
 KIND_SUBTYPES: dict[str, tuple[str, ...]] = {
     "meta": ("gps", "datetime", "device", "serial", "thumbnail", "software"),
     "text": ("phone", "idcard", *FIELD_RISK),
@@ -326,7 +340,7 @@ class Detection:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "contract_version": FIELD_VERSION if self.subtype in FIELD_RISK else CONTRACT_VERSION,
+            "contract_version": _detection_version(self.subtype),
             "record_type": "Detection",
             "id": self.id,
             "image_id": self.image_id,
@@ -360,7 +374,7 @@ class Detection:
         missing = expected - set(data)
         if missing:
             raise ContractError(f"Detection is missing field(s) {sorted(missing)}")
-        version = FIELD_VERSION if data["subtype"] in FIELD_RISK else CONTRACT_VERSION
+        version = _detection_version(data["subtype"])
         if data["contract_version"] != version:
             raise ContractError(f"contract_version must be {version}")
         if data["record_type"] != "Detection":

@@ -26,6 +26,7 @@ from ..secret_store import SecretStore
 from . import face as face_det
 from . import ocr as ocr_det
 from . import qr as qr_det
+from ._imgutil import iou
 from .entities import blocks_to_detections
 from .fields import detect_fields
 from .standin_loader import describe, load_working_image
@@ -173,7 +174,11 @@ def analyze(
             warnings.append(f"OCR field matching failed, skipped: {type(exc).__name__}")
         try:
             legacy = blocks_to_detections(blocks, image_id, cfg=cfg.ocr, store=store, occupied=occupied)
-            detections[:0] = legacy
+            # An overlapping OCR pass can also return the same licence digits
+            # as an ID number. Keep separate printed copies independently.
+            licences = [f.bbox for f in fields if f.subtype == "driver_license"]
+            detections[:0] = [d for d in legacy if d.subtype != "idcard"
+                              or not any(iou(d.bbox, box) >= 0.75 for box in licences)]
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"OCR failed, skipped: {type(exc).__name__}")
         detections.extend(fields)
