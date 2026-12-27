@@ -251,6 +251,8 @@ h2 { margin: 0 0 2px; font-size: 13px; font-weight: 650; letter-spacing: .3px; }
 .item:hover { border-color: var(--line-strong); background: #fcfcfd; }
 .item.on { border-color: var(--accent); background: #f6fbfa; }
 .item.off { opacity: .55; }
+.item.off.uncertain { opacity: 1; border-color: #d69b45; background: #fffbef; }
+.item.off.uncertain .v { color: #75451a; }
 .item input { accent-color: var(--accent); margin: 0; }
 
 .item .k { font-size: 12.5px; font-weight: 600; }

@@ -10,8 +10,8 @@ Two stages: `detect_qr()` returns raw QRHit objects (payload is plaintext and mu
 never be serialised); `build_detections()` converts them into v4 records, sending
 the payload to the SecretStore and keeping only `decodable` plus a typed summary.
 
-Fallback: when pyzbar is missing, only cv2.QRCodeDetector runs. Record what the
-decode rate actually becomes, do not assume it.
+Fallback: OpenCV can decode QR codes and locate some damaged linear barcodes.
+Only pyzbar supplies decoded linear payloads.
 """
 
 from __future__ import annotations
@@ -324,6 +324,56 @@ def _expand_for_quiet_zone(roi: Sequence[int], width: int, height: int, cfg: QrC
     return (x0, y0, max(1, x1 - x0), max(1, y1 - y0))
 
 
+def _stripe_candidates(arr: Any, offset: tuple[int, int], bounds: tuple[int, int]) -> list[QRHit]:
+    """Locate high-contrast bars with a damaged checksum or a narrow glare gap.
+
+    A text line, a regular grille or a QR grid should not qualify. Require tall
+    strokes with aligned ends, a dense series of transitions and varied widths.
+    No value or symbology is inferred from geometry.
+    """
+    import cv2
+    import numpy as np
+
+    scale = min(1.0, 1600 / max(arr.shape[:2]))
+    if min(arr.shape[:2]) * scale < 24:
+        return []
+    if scale < 1:
+        arr = cv2.resize(arr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
+    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    hits = []
+    for rotated, mask in enumerate((binary, binary.T.copy())):
+        bars = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((23, 1), np.uint8))
+        joined = cv2.morphologyEx(bars, cv2.MORPH_CLOSE, np.ones((1, 35), np.uint8))
+        contours, _ = cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for contour in contours:
+            x, y, w, h = cv2.boundingRect(contour)
+            if w < 90 or w < 1.4 * h or w > 12 * h or h < 24:
+                continue
+            density = np.mean(bars[y:y+h, x:x+w] > 0, axis=0)
+            ink = density > 0.85
+            if not 0.24 < ink.mean() < 0.73 or np.mean((density > 0.1) & ~ink) > 0.09:
+                continue
+            edges = np.flatnonzero(np.diff(np.r_[False, ink, False]))
+            widths = edges[1::2] - edges[::2]
+            if len(widths) < 22 or np.percentile(widths, 85) < 1.6 * np.percentile(widths, 15):
+                continue
+            # Linear symbols use a shared module width. Random decorative bars
+            # can pass all the shape tests above, but their gaps do not fit.
+            runs = np.diff(edges)
+            module = np.percentile(runs, 20)
+            units = runs / module
+            aligned = (np.abs(units - np.rint(units)) <= 0.23) & (units >= 0.77) & (units <= 4.23)
+            if aligned.mean() < 0.85:
+                continue
+            if rotated:
+                x, y, w, h = y, x, h, w
+            left, top = x / scale + offset[0], y / scale + offset[1]
+            box = _clamp_box(left, top, left + w / scale, top + h / scale, bounds)
+            hits.append(QRHit(None, box, False, "LINEAR"))
+    return hits
+
+
 def detect_qr(image: Any, roi: Sequence[int] | None = None, cfg: QrConfig | None = None) -> list[QRHit]:
     """Detect and decode QR codes / 1D barcodes. Returns [] when nothing is found.
 
@@ -349,10 +399,11 @@ def detect_qr(image: Any, roi: Sequence[int] | None = None, cfg: QrConfig | None
             hits.extend(_decode_pyzbar(proc, scale, offset, bounds))
         hits = _dedupe(hits, cfg.merge_iou)
 
-    # Only fall back to cv2 when pyzbar decoded nothing (or is missing): at least
-    # cv2 can still report a box.
-    if cv2_available() and not any(h.decodable for h in hits):
-        hits.extend(_decode_cv2(arr, offset, bounds, cfg))
+    # A decoded linear code must not suppress QR fallback on the same image.
+    if cv2_available():
+        if not any(h.decodable and h.symbology == "QRCODE" for h in hits):
+            hits.extend(_decode_cv2(arr, offset, bounds, cfg))
+        hits.extend(_stripe_candidates(arr, offset, bounds))
         hits = _dedupe(hits, cfg.merge_iou)
 
     hits.sort(key=lambda h: (h.bbox[1], h.bbox[0]))
@@ -384,7 +435,7 @@ def build_detections(hits: Sequence[QRHit], image_id: str, store: SecretStore | 
         det_id = f"det-qr-{i:03d}"
         if not hit.decodable or not hit.payload:
             details: dict[str, Any] = {"decodable": False}
-            subtype, risk = "qr_unknown", 1  # spec card K-06 value; see qr_classify header
+            subtype, risk = ("qr_unknown" if hit.symbology == "QRCODE" else "qr_code"), 1
         elif hit.symbology.upper() != "QRCODE":
             subtype, risk = "qr_code", 1
             details = {"decodable": True}

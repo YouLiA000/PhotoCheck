@@ -47,8 +47,11 @@ def full_file_recheck(
     retained_hits: list[dict[str, Any]] = []
     unplanned: list[dict[str, Any]] = []
     for detection in envelope.detections:
-        if any(_matches_retained(detection, known) for known in retained):
+        match = next((i for i, known in enumerate(retained)
+                      if _matches_retained(detection, known)), None)
+        if match is not None:
             retained_hits.append(dict(detection))
+            retained.pop(match)
         else:
             unplanned.append(dict(detection))
 

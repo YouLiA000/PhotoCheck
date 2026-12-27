@@ -1,6 +1,6 @@
 # PhotoCheck
 
-PhotoCheck checks photos locally for phone numbers, ID numbers, QR codes, faces
+PhotoCheck checks photos locally for sensitive text, barcodes, QR codes, faces
 and sensitive metadata. Review the findings and the exported copy before sharing.
 A passed result only covers the current plan and the available probes.
 
@@ -24,6 +24,19 @@ open while using the local web app. No Python installation is required.
 The source adds static WebP and BMP export to PNG, multi-image review, manual
 box editing, ZIP downloads and a stricter offline self-check. These changes
 postdate the downloadable demo. Use `setup.ps1` and `run_app.ps1` for development.
+
+The finding list covers phone and ID numbers, email addresses, and common
+Chinese labels for names, addresses, shipments, WeChat and QQ accounts,
+payment cards, numeric verification codes and passwords. Check unlabeled text,
+long addresses and handwriting manually. Lower-confidence items start unchecked
+and remain visible unless selected. Card numbers, passwords, verification codes,
+faces and code regions always use solid masks when selected.
+
+Check linear barcodes and their printed copies separately. A matching number
+can still be read if only one box is covered. With OpenCV alone the app can
+flag some stripe patterns but cannot decode linear codes. A new sensitive
+field from this extension or a code found outside the plan during the final
+scan blocks delivery. Check the dashed boxes and regenerate the copy.
 
 The app checks the same export for individual downloads, folder access and
 ZIP inclusion. A result marked `confirm` requires review of retained content,

@@ -57,7 +57,7 @@ def build_redaction_plan(
         # QR decoding has error correction, and face recognition remains possible
         # through several aggressive blur/pixelation settings. Both classes are
         # therefore always solid regardless of the UI's generic method choice.
-        if finding["kind"] in {"qr", "face"}:
+        if finding["kind"] in {"qr", "face"} or finding["subtype"] in {"bank_card", "otp", "password"}:
             method = "solid"
         items.append(
             {

@@ -96,6 +96,23 @@ class SchemaSelfCheck(unittest.TestCase):
 
 
 class StructLayer(unittest.TestCase):
+    def test_field_extension_is_strict_in_both_validators(self):
+        field = {
+            "contract_version": "photocheck/v4.1", "record_type": "Detection",
+            "id": "det-otp-001", "image_id": "demo", "kind": "text", "subtype": "otp",
+            "bbox": [12, 20, 90, 32], "evidence": "ocr_rule", "risk": 3, "detector_score": 0.95,
+            "details": {"masked_preview": "****", "basis": "label", "needs_review": False},
+        }
+        checker = _SchemaChecker(load_schema())
+        self.assertFalse(checker.validate(field))
+        self.assertTrue(validate_records(field).ok)
+        for invalid in (dict(field, contract_version="photocheck/v4"),
+                        dict(field, subtype="phone"), dict(field, kind="meta"),
+                        dict(field, details=dict(field["details"], masked_preview="bad")),
+                        dict(field, details=dict(field["details"], needs_review=1))):
+            self.assertTrue(checker.validate(invalid))
+            self.assertFalse(validate_records(invalid).ok)
+
     def setUp(self):
         self.records = load_records(VALID)
 

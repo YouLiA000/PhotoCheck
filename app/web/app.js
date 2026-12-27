@@ -115,7 +115,7 @@ async function refreshStatus() {
         detectors.qr_backend === 'cv2';
       if (limited) {
         engine.textContent = engine.textContent.replace('引擎就绪', '部分能力受限');
-        if (detectors.qr_backend === 'cv2') engine.textContent += ' / 一维条码不可用';
+        if (detectors.qr_backend === 'cv2') engine.textContent += ' / 一维条码仅提示部分疑似区域，无法解码';
       }
       engine.className = limited ? 'pill warn' : 'pill';
     } else {
@@ -223,7 +223,7 @@ async function detect(file) {
     state.height = data.height;
     state.analysisId = data.analysis_id;
     state.detections = data.detections.filter((d) => d.bbox);  // 元数据没有框
-    state.selected = new Set(state.detections.map((d) => d.id));
+    state.selected = initialSelection(state.detections);
     state.detected = true;
 
     presentReview();
@@ -274,9 +274,29 @@ function presentReview() {
   }
 }
 
+function initialSelection(items) {
+  return new Set(items.filter(d => !d.needs_review).map(d => d.id));
+}
+
+function fieldNotes(items, selected) {
+  const notes = [];
+  const pending = items.filter(d => d.needs_review && !selected.has(d.id)).length;
+  if (pending) notes.push('有 ' + pending + ' 项待判断，当前保留。请定位查看，勾选即可遮盖。');
+  const codes = items.filter(d => d.subtype === 'qr_code');
+  if (items.some(d => d.subtype === 'barcode_text' && codes.some(code => {
+    const [x, y, w, h] = code.bbox;
+    const [a, b, width, height] = d.bbox;
+    return a + width / 2 >= x && a + width / 2 <= x + w &&
+      b >= y + h - height && b <= y + h + 2 * height &&
+      selected.has(code.id) !== selected.has(d.id);
+  }))) notes.push('条码和下方号码只遮盖了一处，另一处仍可能读出相同内容。');
+  else if (codes.length) notes.push('请一起核对一维条码与印刷号码，号码漏检时可手动补框。');
+  return notes;
+}
+
 function reviewNote() {
   const rep = state.result;
-  const notes = [];
+  const notes = fieldNotes(state.detections, state.selected);
   if (state.info?.has_transparency) {
     notes.push('自动检测使用白底。请切换深色底，检查浅色文字和码区。底色不会写进副本。');
   }
@@ -293,6 +313,8 @@ function reviewNote() {
   if (rep && rep.qr_probe_status !== 'completed') notes.push('二维码形状检查未完成，请重新生成副本。');
   if (rep?.full_recheck?.unplanned?.some(item => item.kind === 'qr')) {
     notes.push('整图重扫发现计划外二维码，请补框后重新生成。');
+  } else if (rep?.full_recheck?.unplanned?.some(d => d.contract_version === 'photocheck/v4.1')) {
+    notes.push('红色虚线标出了重扫发现的敏感字段，请核对后补框。');
   } else if (rep?.full_recheck?.unplanned_count) {
     notes.push('整图重扫发现计划外项目，请复核。');
   }
@@ -369,6 +391,11 @@ function drawOverlay() {
   for (const bbox of state.result?.undecoded_qr || []) {
     addBox(bbox, '#ea580c', true, '疑似二维码').style.pointerEvents = 'none';
   }
+  for (const hit of state.result?.full_recheck?.unplanned || []) {
+    if (hit.contract_version === 'photocheck/v4.1' && hit.bbox) {
+      addBox(hit.bbox, '#b91c1c', true, '重扫发现').style.pointerEvents = 'none';
+    }
+  }
   drawManualBoxes(svg, addBox);
   updateManualTools();
 }
@@ -380,6 +407,7 @@ function riskColor(risk) {
 }
 
 function subtypeLabel(d) {
+  if (d.field_label) return d.field_label;
   const names = {
     phone: '手机号', idcard: '身份证', face_region: '人脸',
     qr_wifi: 'Wi-Fi 码', qr_vcard: '名片码', qr_contact: '联系人码',
@@ -413,7 +441,7 @@ function metadataComparison(metadata) {
     rows.join('') + '</tbody></table><p>' + status + '</p>';
 }
 
-const manualItems = ['姓名', '地址和门牌', '手写内容', '屏幕边缘', '模糊小字', '未识别的码区'];
+const manualItems = ['无标签姓名', '换行地址和门牌', '手写内容', '屏幕边缘', '模糊小字', '码区与印刷号码'];
 
 function renderChecklist() {
   const list = $('#manualChecklist');
@@ -438,6 +466,10 @@ function renderChecklist() {
 }
 
 function evidenceLabel(item) {
+  const reasons = {label: '字段标签与内容', format: '邮箱格式', checksum: '号码校验位相符',
+    barcode: '与上方条码内容一致', continuation: '上方地址的续行'};
+  if (item.basis && reasons[item.basis]) return '文字识别 · ' + reasons[item.basis];
+  if (item.subtype === 'qr_code' && item.decodable === false) return '疑似条码 · 未能解码';
   if (item.evidence === 'ocr_rule') {
     return item.subtype === 'idcard' ? '文字识别 · 证件号格式' : '文字识别 · 手机号格式';
   }
@@ -462,7 +494,9 @@ function renderList() {
     const on = state.selected.has(d.id);
     const el = document.createElement('div');
     el.className = `item risk-${d.risk} ${on ? 'on' : 'off'}`;
-    const detail = d.masked_preview || d.idcard_check || d.safe_domain || d.safe_ssid || '';
+    if (d.needs_review) el.classList.add('uncertain');
+    const detail = d.needs_review ? '待判断 · 请定位查看' :
+      d.basis ? '原文已隐藏' : d.masked_preview || d.idcard_check || d.safe_domain || d.safe_ssid || '';
     const extra = d.idcard_check === 'fail' ? '　校验位未通过' : '';
     el.innerHTML = `
       <input id="choice-${list.childElementCount}" type="checkbox" ${on ? 'checked' : ''}>
@@ -688,7 +722,7 @@ function renderReport(rep) {
     const label = { passed: '本区域未发现残留', not_applicable: '需人工确认',
       failed: '未通过', not_run: '未执行' }[c.status] || '待确认';
     const method = {
-      a_qr_probe: '二维码复检',
+      a_qr_probe: '码区复检',
       a_ocr_probe: '文字复检',
       a_face_probe: '人脸复检',
       solid_black_region: '整块复核',
@@ -924,8 +958,8 @@ function init() {
   $('#method').addEventListener('change', (e) => {
     const notes = {
       solid: '纯色块：整块覆盖，仍需检查覆盖范围。',
-      mosaic: '马赛克：用于文字区域；人脸区域会自动改用实心遮盖。',
-      blur: '模糊：用于文字区域；人脸区域会自动改用实心遮盖。',
+      mosaic: '人脸、码区、银行卡号、密码和验证码始终实心遮盖。',
+      blur: '人脸、码区、银行卡号、密码和验证码始终实心遮盖。',
     };
     state.method = e.target.value;
     state.methodNote = notes[e.target.value] || '';

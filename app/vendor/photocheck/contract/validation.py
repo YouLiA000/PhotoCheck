@@ -165,6 +165,8 @@ def validate_records(
                 raise ContractError("QR regions must always use solid redaction")
             if finding["kind"] == "face" and item["method"] != "solid":
                 raise ContractError("face regions must always use solid redaction")
+            if finding["subtype"] in {"bank_card", "otp", "password"} and item["method"] != "solid":
+                raise ContractError("payment and login secrets require solid redaction")
 
         if reports:
             report = reports[0]

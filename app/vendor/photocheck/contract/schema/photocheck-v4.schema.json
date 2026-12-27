@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://photocheck.local/contract/schema/photocheck-v4.schema.json",
-  "title": "PhotoCheck 共享契约 v4",
-  "description": "五类独立记录（ImageDescriptor / Detection / Decision / RedactionPlan / VerificationReport）的严格定义。每条记录必须带 contract_version=\"photocheck/v4\" 与 record_type；禁止未知字段。原始文字、二维码 payload、EXIF 值与内嵌缩略图不进入任何可序列化记录。跨记录不变量（引用完整性、revision 连续性、disposal_state 推导）由 validate_records.py 检查，不在本文件内表达。",
+  "title": "PhotoCheck v4 与 v4.1 文字发现扩展",
+  "description": "既有记录使用 photocheck/v4。新增文字类别仅接受 photocheck/v4.1 的 Detection，禁止原值和自由文本摘要。其他四类记录保持 v4。",
   "oneOf": [
     { "$ref": "#/$defs/ImageDescriptor" },
     { "$ref": "#/$defs/Detection" },
@@ -30,6 +30,19 @@
     "subtypeTextEnum": {
       "description": "text 类 subtype。v1.4 只保留手机号与身份证号。",
       "enum": ["phone", "idcard"]
+    },
+    "fieldSubtype": {
+      "enum": ["contact_name", "postal_address", "email", "wechat", "qq", "bank_card", "otp", "password", "tracking", "barcode_text"]
+    },
+    "fieldDetails": {
+      "type": "object",
+      "required": ["masked_preview", "basis", "needs_review"],
+      "additionalProperties": false,
+      "properties": {
+        "masked_preview": { "const": "****" },
+        "basis": { "enum": ["label", "format", "checksum", "barcode", "continuation"] },
+        "needs_review": { "type": "boolean" }
+      }
     },
     "subtypeQrEnum": {
       "description": "qr 类 subtype。",
@@ -170,7 +183,7 @@
         "details"
       ],
       "properties": {
-        "contract_version": { "$ref": "#/$defs/contractVersion" },
+        "contract_version": { "enum": ["photocheck/v4", "photocheck/v4.1"] },
         "record_type": { "const": "Detection" },
         "id": {
           "description": "在一个 image_id 内唯一；多个检测器不得复用同一个 ID。",
@@ -216,12 +229,28 @@
           },
           "then": {
             "properties": {
-              "subtype": { "$ref": "#/$defs/subtypeTextEnum" },
               "bbox": { "$ref": "#/$defs/bbox" },
-              "evidence": { "const": "ocr_rule" },
-              "details": { "$ref": "#/$defs/detailsText" }
+              "evidence": { "const": "ocr_rule" }
             },
             "allOf": [
+              {
+                "if": { "properties": { "contract_version": { "const": "photocheck/v4" } } },
+                "then": {
+                  "properties": {
+                    "subtype": { "$ref": "#/$defs/subtypeTextEnum" },
+                    "details": { "$ref": "#/$defs/detailsText" }
+                  }
+                }
+              },
+              {
+                "if": { "properties": { "contract_version": { "const": "photocheck/v4.1" } } },
+                "then": {
+                  "properties": {
+                    "subtype": { "$ref": "#/$defs/fieldSubtype" },
+                    "details": { "$ref": "#/$defs/fieldDetails" }
+                  }
+                }
+              },
               {
                 "if": {
                   "properties": { "subtype": { "const": "idcard" } },
@@ -237,6 +266,10 @@
               }
             ]
           }
+        },
+        {
+          "if": { "properties": { "contract_version": { "const": "photocheck/v4.1" } } },
+          "then": { "properties": { "kind": { "const": "text" } } }
         },
         {
           "if": {

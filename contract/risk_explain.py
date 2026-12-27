@@ -32,6 +32,9 @@ SUBTYPE_LABEL = {
     "gps": "GPS 坐标", "datetime": "拍摄时间", "device": "设备型号",
     "serial": "设备序列号", "thumbnail": "内嵌缩略图", "software": "处理软件",
     "phone": "手机号", "idcard": "身份证号", "face_region": "人脸区域",
+    "contact_name": "姓名", "postal_address": "地址或门牌", "email": "邮箱",
+    "wechat": "微信号", "qq": "QQ 号", "bank_card": "银行卡号", "otp": "验证码",
+    "password": "密码或口令", "tracking": "快递单号", "barcode_text": "条码下方号码",
     "qr_vcard": "名片 / 联系人", "qr_wifi": "Wi-Fi 密码", "qr_wechat_pay": "收款码",
     "qr_alipay": "收款码", "qr_link": "普通链接", "qr_code": "条码",
     "qr_unknown": "未识别二维码", "qr_wechat_card": "微信名片",
@@ -98,6 +101,8 @@ def phrase_of(detection: Mapping) -> str:
 
 def evidence_of(detection: Mapping) -> str:
     """evidence 的中文名。未知代码返回原值，方便发现枚举漏了哪一类。"""
+    if detection.get("subtype") == "qr_code":
+        return "条码解码" if (detection.get("details") or {}).get("decodable") else "疑似条码区域"
     code = evidence_code(detection)
     return EVIDENCE_LABEL.get(code, code or "—")
 
