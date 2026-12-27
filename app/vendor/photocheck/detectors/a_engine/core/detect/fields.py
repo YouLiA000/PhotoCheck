@@ -20,7 +20,9 @@ _LABEL = re.compile(
     travel.LABELS
     + r"|(?P<contact_name>收件人|寄件人|发件人|收货人|联系人|姓名|收方姓名|寄方姓名)"
     r"|(?P<postal_address>(?:收货|寄件|收件|公司|工作|家庭|联系|详细|通讯)?地址|住址|门牌号)"
-    r"|(?P<wechat>微信(?:号|ID)|微信(?=\s*:))|(?P<qq>(?<![A-Z0-9])QQ(?:号码|号)?(?!群|[A-Z]))"
+    r"|(?P<wechat>微信(?:号|ID)|微信(?=\s*:))"
+    # OCR can join a phone number and an explicit QQ label. Bare QQ may be part of a booking code.
+    r"|(?P<qq>(?<![A-Z])QQ号码?(?!群|[A-Z])|(?<![A-Z0-9])QQ(?!号|群|[A-Z]))"
     r"|(?P<otp>(?:短信|邮箱|登录|动态)?验证码|动态码)"
     rf"|(?P<password>{_PASSWORD.pattern})"
     r"|(?P<tracking>快递单号|物流单号|运单号|运单编号)"
@@ -88,9 +90,16 @@ def _password_spans(blocks: Sequence[TextBlock], lines: list[str]):
                         and not lines[j][start:].upper().startswith("QQ")):
                     continue
             token = _PASSWORD_RUN.match(lines[j], start)
-            if not token or "**" in token[0] or set(token[0]) <= set("*.-_"):
+            if not token or set(token[0]) <= set("*.-_"):
                 continue
-            ambiguous = (len(token[0]) > 64 or re.search(r"[;|].*[:=]|QQ[:=]|[;|]$", token[0], re.I)
+            # A mask in an adjacent account must not discard a preceding password.
+            # Keep the whole run for review: the separator may itself be part of the password.
+            mask_at = token[0].find("**")
+            # Require at least four password characters before the separator.
+            if mask_at >= 0 and not re.search(r"[;|]|QQ[:=]", token[0][4:mask_at], re.I):
+                continue
+            ambiguous = (mask_at >= 0 or len(token[0]) > 64
+                         or re.search(r"[;|].*[:=]|QQ[:=]|[;|]$", token[0], re.I)
                          or token.end() < len(lines[j]) and not lines[j][token.end()].isspace()
                          and not _LABEL.match(lines[j], token.end()))
             yield j, start, token.end(), bool(ambiguous or blocks[i].score < 0.8)

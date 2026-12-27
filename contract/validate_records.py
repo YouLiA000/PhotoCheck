@@ -694,7 +694,7 @@ def validate_cross_record(records: Sequence[Mapping[str, Any]], report: Validati
                 report.error(
                     "secret_method_not_solid",
                     f"RedactionPlan({image_id}).items[{item['id']}].method",
-                    "银行卡号、密码、验证码、票据编号、证件号和学号必须实心遮盖",
+                    "银行卡号、密码、验证码、票据编号、护照号、驾驶证号和学号必须实心遮盖",
                 )
             if det and det.get("kind") == "face" and item["method"] != "solid":
                 report.error(
