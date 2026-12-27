@@ -37,6 +37,7 @@ if str(VENDOR) not in sys.path:
     sys.path.insert(0, str(VENDOR))
 
 from photocheck.contract import build_redaction_plan  # noqa: E402
+from photocheck.contract.field_policy import FIELD_NAMES as TEXT_FIELDS  # noqa: E402
 from photocheck.core import find_bundled_exiftool, ingest_image, process_and_export  # noqa: E402
 from photocheck.core.full_recheck import IOU_MATCH_THRESHOLD  # noqa: E402
 from photocheck.core.redaction import expand_bbox  # noqa: E402
@@ -422,12 +423,7 @@ def save_upload(filename: str, payload: bytes) -> str:
 # --------------------------------------------------------------------------
 
 
-FIELD_NAMES = {
-    "contact_name": "姓名", "postal_address": "地址或门牌", "email": "邮箱",
-    "wechat": "微信号", "qq": "QQ 号", "bank_card": "银行卡号", "otp": "验证码",
-    "password": "密码或口令", "tracking": "快递单号", "barcode_text": "条码下方号码",
-    "qr_code": "一维条码",
-}
+FIELD_NAMES = {**TEXT_FIELDS, "qr_code": "一维条码"}
 
 
 def _public_detection(item: dict[str, Any]) -> dict[str, Any]:

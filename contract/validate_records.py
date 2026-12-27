@@ -33,6 +33,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 CONTRACT_VERSION = "photocheck/v4"
+SOLID_FIELDS = frozenset({
+    "bank_card", "otp", "password", "passport", "driver_license", "student_id",
+    "ticket_number", "travel_order", "booking_ref",
+})
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema" / "photocheck-v4.schema.json"
 
 RECORD_TYPES = (
@@ -686,11 +690,11 @@ def validate_cross_record(records: Sequence[Mapping[str, Any]], report: Validati
                     f"RedactionPlan({image_id}).items[{item['id']}].method",
                     f"二维码区域必须实心遮盖，当前为 {item['method']}；QR 有纠错能力，半遮可能仍可解",
                 )
-            if det and det.get("subtype") in {"bank_card", "otp", "password"} and item["method"] != "solid":
+            if det and det.get("subtype") in SOLID_FIELDS and item["method"] != "solid":
                 report.error(
                     "secret_method_not_solid",
                     f"RedactionPlan({image_id}).items[{item['id']}].method",
-                    "银行卡号、密码和验证码必须实心遮盖",
+                    "银行卡号、密码、验证码、票据编号、证件号和学号必须实心遮盖",
                 )
             if det and det.get("kind") == "face" and item["method"] != "solid":
                 report.error(

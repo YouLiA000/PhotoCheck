@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+from .field_policy import FIELD_NAMES
+
 PHONE_HEAD = 3
 PHONE_TAIL = 4
 PHONE_LEN = 11
@@ -80,9 +82,6 @@ def mask_for(kind: str, subtype: str, value: str | None = None) -> str:
         return mask_phone(value or "")
     if kind == "text" and subtype == "idcard":
         return mask_idcard(value or "")
-    if kind == "text" and subtype in {
-        "contact_name", "postal_address", "email", "wechat", "qq",
-        "bank_card", "otp", "password", "tracking", "barcode_text",
-    }:
+    if kind == "text" and subtype in FIELD_NAMES:
         return "****"
     return mask_summary(kind, subtype)

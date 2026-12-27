@@ -298,6 +298,34 @@ test('barcode reminder tracks which printed copy was left visible', () => {
   assert.match(context.evidenceLabel({subtype:'qr_code', decodable:false}), /未能解码/);
 });
 
+test('ambiguous passwords prompt a boundary check even after selection', () => {
+  const {context} = reviewContext();
+  const item = {id:'p', subtype:'password', needs_review:true, basis:'label'};
+  const initial = context.initialSelection([item]);
+  assert.equal(initial.size, 0);
+  for (const chosen of [initial, new Set(['p'])]) {
+    assert.match(context.fieldNotes([item], chosen).join(''), /首尾字符/);
+  }
+  assert.match(context.evidenceLabel(item), /密码边界/);
+});
+
+test('travel references and codes are independent and mixed choices are visible', () => {
+  const {context} = reviewContext();
+  const rows = [{id:'one', subtype:'ticket_number'}, {id:'two', subtype:'ticket_number'},
+    {id:'three', subtype:'booking_ref'}, {id:'four', kind:'qr', subtype:'qr_link'}];
+  const selection = context.initialSelection(rows);
+  assert.doesNotMatch(context.fieldNotes(rows, selection).join(''), /仍保留/);
+  for (const id of ['one', 'three', 'four']) {
+    selection.delete(id);
+    assert.match(context.fieldNotes(rows, selection).join(''), /仍保留/);
+    selection.add(id);
+  }
+  assert.equal(context.isExtendedField({contract_version:'photocheck/v4.2'}), true);
+  assert.equal(context.isExtendedField({contract_version:'photocheck/v4.1'}), true);
+  assert.equal(context.isExtendedField({contract_version:'photocheck/v4'}), false);
+  assert.match(context.evidenceLabel({subtype:'license_plate',basis:'format'}), /车牌/);
+});
+
 function batchContext() {
   const env = reviewContext({realDownload: true});
   env.rows = vm.runInContext(`

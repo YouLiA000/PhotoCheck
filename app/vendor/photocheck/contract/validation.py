@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 from typing import Any, Iterable, Mapping
 
+from .field_policy import SOLID_FIELDS
+
 try:
     import jsonschema
 except ImportError as exc:  # pragma: no cover - exercised only without dev deps
@@ -165,8 +167,8 @@ def validate_records(
                 raise ContractError("QR regions must always use solid redaction")
             if finding["kind"] == "face" and item["method"] != "solid":
                 raise ContractError("face regions must always use solid redaction")
-            if finding["subtype"] in {"bank_card", "otp", "password"} and item["method"] != "solid":
-                raise ContractError("payment and login secrets require solid redaction")
+            if finding["subtype"] in SOLID_FIELDS and item["method"] != "solid":
+                raise ContractError("protected identifiers and secrets require solid redaction")
 
         if reports:
             report = reports[0]

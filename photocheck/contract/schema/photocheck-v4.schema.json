@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://photocheck.local/contract/schema/photocheck-v4.schema.json",
-  "title": "PhotoCheck v4 与 v4.1 文字发现扩展",
-  "description": "既有记录使用 photocheck/v4。新增文字类别仅接受 photocheck/v4.1 的 Detection，禁止原值和自由文本摘要。其他四类记录保持 v4。",
+  "title": "PhotoCheck v4、v4.1 和 v4.2 文字发现扩展",
+  "description": "v4.1 日常字段及 v4.2 出行、证件和车辆字段仅适用于文字 Detection，禁止原值和自由文本摘要。其他记录保持 v4。",
   "oneOf": [
     { "$ref": "#/$defs/ImageDescriptor" },
     { "$ref": "#/$defs/Detection" },
@@ -33,6 +33,9 @@
     },
     "fieldSubtype": {
       "enum": ["contact_name", "postal_address", "email", "wechat", "qq", "bank_card", "otp", "password", "tracking", "barcode_text"]
+    },
+    "travelSubtype": {
+      "enum": ["passenger_name", "ticket_number", "travel_order", "booking_ref", "passport", "driver_license", "student_id", "license_plate", "room_number"]
     },
     "fieldDetails": {
       "type": "object",
@@ -183,7 +186,7 @@
         "details"
       ],
       "properties": {
-        "contract_version": { "enum": ["photocheck/v4", "photocheck/v4.1"] },
+        "contract_version": { "enum": ["photocheck/v4", "photocheck/v4.1", "photocheck/v4.2"] },
         "record_type": { "const": "Detection" },
         "id": {
           "description": "在一个 image_id 内唯一；多个检测器不得复用同一个 ID。",
@@ -252,6 +255,15 @@
                 }
               },
               {
+                "if": { "properties": { "contract_version": { "const": "photocheck/v4.2" } } },
+                "then": {
+                  "properties": {
+                    "subtype": { "$ref": "#/$defs/travelSubtype" },
+                    "details": { "$ref": "#/$defs/fieldDetails" }
+                  }
+                }
+              },
+              {
                 "if": {
                   "properties": { "subtype": { "const": "idcard" } },
                   "required": ["subtype"]
@@ -268,7 +280,7 @@
           }
         },
         {
-          "if": { "properties": { "contract_version": { "const": "photocheck/v4.1" } } },
+          "if": { "properties": { "contract_version": { "enum": ["photocheck/v4.1", "photocheck/v4.2"] } } },
           "then": { "properties": { "kind": { "const": "text" } } }
         },
         {

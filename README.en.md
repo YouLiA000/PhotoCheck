@@ -30,7 +30,17 @@ Chinese labels for names, addresses, shipments, WeChat and QQ accounts,
 payment cards, numeric verification codes and passwords. Check unlabeled text,
 long addresses and handwriting manually. Lower-confidence items start unchecked
 and remain visible unless selected. Card numbers, passwords, verification codes,
-faces and code regions always use solid masks when selected.
+faces and code regions always use solid masks when selected. Passwords may
+contain semicolons, vertical bars or QQ. Inspect both ends of the box when
+the boundary is uncertain. Check spaces and line breaks manually.
+
+Chinese and English travel labels help locate passenger names, ticket numbers,
+travel orders, booking references and room numbers. Check every printed copy
+and code separately. The same workflow recognizes labeled passport, driving
+licence and student numbers, plus common mainland Chinese licence plates
+readable by OCR. Ticket and booking identifiers, document numbers and student
+IDs always use solid masks when selected. Check oblique plates, unlabeled
+values and machine-readable lines manually.
 
 Check linear barcodes and their printed copies separately. A matching number
 can still be read if only one box is covered. With OpenCV alone the app can
