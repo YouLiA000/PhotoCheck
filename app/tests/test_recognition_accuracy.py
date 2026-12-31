@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from itertools import combinations
+
+import numpy as np
 import pytest
 
 from app import service
@@ -22,6 +25,62 @@ def match(rows):
     detected, spans = detect_fields(rows, "synthetic", [])
     legacy = entities.blocks_to_detections(rows, "synthetic", occupied=spans)
     return detected, legacy
+
+
+def _cell_hits(parts):
+    cells = []
+    x = 30
+    for part in parts:
+        width = 12 * len(part)
+        cells.append(TextBlock(part, (x, 20, width, 31), 0.99))
+        x += width + 3
+    merged = ocr._merge_same_line(cells, DEFAULT_CONFIG.ocr)
+    return [d.bbox for d in match(merged)[1]]
+
+
+def test_identifier_separators_at_cell_edges():
+    other = PHONE[:-1] + "7"
+    for sep in ("·", "-", "－", "_", "—", ".", " ", "　", "\t"):
+        for cells in ([PHONE + sep, other], [PHONE, sep + other], [PHONE, sep, other]):
+            last = 30 + sum(map(len, cells)) * 12 + 3 * (len(cells) - 1)
+            assert _cell_hits(cells) == [(30, 20, 132, 31), (last - 132, 20, 132, 31)]
+
+
+def test_identifier_splits_on_either_side():
+    other = PHONE[:-1] + "7"
+    for a, b in combinations(range(1, len(PHONE)), 2):
+        pieces = [PHONE[:a], PHONE[a:b], PHONE[b:]]
+        assert _cell_hits(pieces) == [(30, 20, 138, 31)]
+        assert _cell_hits([other, *pieces]) == [(30, 20, 132, 31), (165, 20, 138, 31)]
+        assert _cell_hits([*pieces, other]) == [(30, 20, 138, 31), (171, 20, 132, 31)]
+        assert _cell_hits([*pieces, *pieces]) == [(30, 20, 138, 31), (171, 20, 138, 31)]
+
+
+def test_recover_digit_gap_requires_clear_regular_strokes():
+    block = TextBlock("顾宁" + PHONE, (5, 2, 150, 20), 0.99)
+    image = np.full((26, 160, 3), 255, dtype=np.uint8)
+    for x in [5, 21, *range(45, 146, 10)]:
+        image[6:18, x:x + 6] = 0
+    recovered = ocr._recover_digit_gap(block, image)
+    assert recovered.parts == ((0, 2, (5, 2, 22, 20)), (2, 13, (45, 2, 110, 20)))
+    assert ocr._recover_digit_gap(recovered, image) is recovered
+    assert ocr._recover_digit_gap(block, np.maximum(image, 210)) is block
+    image[6:18, 85:91] = 255
+    assert ocr._recover_digit_gap(block, image) is block
+
+
+@pytest.mark.parametrize("prefix,kind", [("顾宁", "contact_name"), ("青云路28号", "postal_address")])
+def test_contact_and_trailing_phone_can_be_selected_independently(prefix, kind):
+    for punct in ("，", ",", " ， "):
+        line = TextBlock(punct + prefix + " " + PHONE, (60, 55, 480, 46), 0.99)
+        fields, numbers = match([line])
+        assert [d.subtype for d in fields + numbers] == [kind, "phone"]
+        left, right = fields[0], numbers[0]
+        assert left.bbox[0] + left.bbox[2] <= right.bbox[0]
+        rows = [left.to_dict(), right.to_dict()]
+        for chosen in ({left.id}, {right.id}, {left.id, right.id}):
+            boxes = service._prepare_redaction_boxes(rows, 640, 160, selected_ids=chosen)
+            service._check_retained_text(boxes, chosen, (640, 160))
 
 
 def test_address_context_does_not_own_an_identifier_on_the_same_line():

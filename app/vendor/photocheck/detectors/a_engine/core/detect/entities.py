@@ -296,13 +296,18 @@ def blocks_to_detections(
                 details = {"masked_preview": mask_idcard(ent.value), "idcard_check": ent.check}
                 risk = RISK_BY_IDCARD_CHECK.get(ent.check, 2)
 
+            # Share the field locator's width model when another field occupies
+            # this block, including when a phone is the final item on the line.
+            # Trailing separators alone (e.g. a middle dot) are not another field.
+            suffix, _ = normalize_with_index(block.text[ent.end + 1:])
+            weighted = bool(suffix or (occupied and occupied.get(index)))
             detections.append(
                 Detection(
                     id=det_id,
                     image_id=image_id,
                     kind="text",
                     subtype=ent.subtype,
-                    bbox=_slice_box(block, ent.start, ent.end, weighted=ent.end < len(block.text) - 1),
+                    bbox=_slice_box(block, ent.start, ent.end, weighted=weighted),
                     detector_score=round(float(block.score), 4),
                     risk=risk,
                     details=details,
