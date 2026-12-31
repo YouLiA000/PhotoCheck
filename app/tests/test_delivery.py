@@ -261,6 +261,35 @@ def test_zip_failure_identifies_selected_index_without_file_details(client, reco
     assert client("/api/batch", {"items": [fresh]})[0] == 200
 
 
+@pytest.mark.parametrize("cause", ["expired", "missing", "changed", "replaced"])
+def test_individual_delivery_recovery(client, records, example, cause):
+    report, item = generate(client, example)
+    session = service.SESSION
+    path = session.published[records].txt_path
+    if cause == "expired":
+        session.analyses[records] = replace(session.analyses[records], created_at=0)
+    elif cause == "missing":
+        path.unlink()
+    elif cause == "changed":
+        path.write_bytes(b"unrelated")
+    else:
+        generate(client, example)
+    for route in ("/api/download", "/api/reveal", report["output_url"], *report["reports"].values()):
+        status, body = client(route, item if route in ("/api/download", "/api/reveal") else None)
+        assert status == 400
+        assert json.loads(body)["recovery"] == ("redetect" if cause == "expired" else "regenerate")
+        assert records.encode() not in body and path.name.encode() not in body
+
+
+def test_missing_confirmation_does_not_expire_a_valid_copy(client, example):
+    example.full_recheck["warnings"] = ["face unavailable"]
+    report, item = generate(client, example)
+    assert report["delivery"]["mode"] == "confirm"
+    status, body = client("/api/download", dict(item, confirmed=False))
+    assert status == 400 and "recovery" not in json.loads(body)
+    assert client("/api/download", dict(item, confirmed=True))[0] == 200
+
+
 def test_expired_detection_requires_a_new_review_and_keeps_cleanup_available(client, records, example):
     _, item = generate(client, example)
     session = service.SESSION

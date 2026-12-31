@@ -32,6 +32,11 @@ function newReview() {
     analysisId: null,
     revision: 1,
     zoom: 1,
+    center: [0.5, 0.5],
+    split: 50,
+    scope: 'all',
+    focusIndex: -1,
+    resumeView: 'detect',
     working: false,
     warnings: [],
     methodNote: '',
@@ -184,6 +189,11 @@ function resetView() {
     $('#' + id).textContent = '';
   }
   $('#reviewNote').hidden = true;
+  $('#reviewBar').hidden = true;
+  $('#retryAnalysis').hidden = true;
+  $('#clearFilter').hidden = true;
+  $('#photoStage').removeAttribute('style');
+  $('#wrap').classList.remove('ready');
   $('#listNote').hidden = true;
   $('#manualReview').open = false;
   $('#manualChecklist').replaceChildren();
@@ -264,13 +274,14 @@ function presentReview() {
 
   renderStage();
   setView('detect');
-  reviewNote();
   renderList();
+  reviewNote();
   $('#btnProcess').disabled = false;
   updateHint();
   if (state.result) {
     renderReport(state.result);
-    presentOutput(state.result);
+    presentOutput(state.result, state.resumeView);
+    centerAt(state.center);
   }
 }
 
@@ -321,6 +332,9 @@ function fieldNotes(items, selected) {
 function reviewNote() {
   const rep = state.result;
   const notes = fieldNotes(state.detections, state.selected);
+  if (state.recovery === 'regenerate') {
+    notes.unshift('旧副本已失效，勾选和补框仍保留。请重新生成并核对副本。');
+  }
   if (state.info?.has_transparency) {
     notes.push('自动检测使用白底。请切换深色底，检查浅色文字和码区。底色不会写进副本。');
   }
@@ -349,24 +363,26 @@ function reviewNote() {
   $('#coverQr').hidden = !n;
   $('#reviewNote').textContent = notes.join(' ');
   $('#reviewNote').hidden = !notes.length;
+  renderNavigator();
 }
 
-function zoomTo(value) {
-  const wrap = $('#wrap');
+function zoomTo(value, center = viewCenter()) {
+  const stage = $('#photoStage');
   state.zoom = Math.max(1, Math.min(4, value));
   updateViewportFocus();
-  wrap.style.width = `${state.zoom * 100}%`;
-  wrap.style.maxWidth = `calc(${62 * state.zoom}vh * ${state.width} / ${state.height})`;
-  $('#zoomReset').textContent = `${state.zoom * 100}%`;
+  stage.style.width = (state.zoom * 100) + '%';
+  stage.style.maxWidth = 'calc(var(--fit-height, 62vh) * ' + state.zoom + ' * ' + state.width + ' / ' + state.height + ')';
+  $('#zoomReset').textContent = (state.zoom * 100) + '%';
+  $('#zoomIn').disabled = state.zoom === 4;
+  $('#zoomOut').disabled = state.zoom === 1;
+  centerAt(center);
 }
 
 function renderStage() {
-  const wrap = $('#wrap');
   const img = $('#stageImg');
-  wrap.style.aspectRatio = `${state.width} / ${state.height}`;
-  wrap.classList.add('ready');
-  zoomTo(1);
-  $('#viewport').scrollTo(0, 0);
+  $('#photoStage').style.aspectRatio = state.width + ' / ' + state.height;
+  $('#wrap').classList.add('ready');
+  zoomTo(state.zoom, state.center);
   img.src = state.info.image_url;
   img.hidden = false;
   $('#placeholder').hidden = true;
@@ -378,7 +394,7 @@ function drawOverlay() {
   svg.setAttribute('viewBox', `0 0 ${state.width} ${state.height}`);
   svg.innerHTML = '';
   const ns = 'http://www.w3.org/2000/svg';
-  const scale = Math.max(state.width, state.height) / 700;
+  const scale = state.width / ($('#photoStage').clientWidth || 700);
 
   const addBox = (bbox, color, dashed, label) => {
     const [x, y, w, h] = bbox;
@@ -392,7 +408,9 @@ function drawOverlay() {
     rect.setAttribute('rx', 4 * scale);
     if (dashed) rect.setAttribute('stroke-dasharray', '7 4');
     svg.appendChild(rect);
-    if (label) {
+    // A full caption on a small row can hide the row above it. The list and
+    // review bar still identify every box, including at fit-to-window scale.
+    if (label && h >= 20 * scale && y >= 22 * scale) {
       const t = document.createElementNS(ns, 'text');
       t.setAttribute('x', x + 2 * scale);
       t.setAttribute('y', Math.max(16 * scale, y - 10 * scale));
@@ -409,22 +427,26 @@ function drawOverlay() {
     return rect;
   };
 
-  state.detections.forEach((d) => {
-    const on = state.selected.has(d.id);
-    const color = on ? riskColor(d.risk) : '#aab1bd';
-    addBox(d.bbox, color, !on, on ? subtypeLabel(d) : '');
-  });
-  for (const bbox of state.result?.qr_text_candidates || []) {
-    addBox(bbox, '#7e22ce', true, '请核对码区').style.pointerEvents = 'none';
-  }
-  for (const bbox of state.result?.undecoded_qr || []) {
-    addBox(bbox, '#ea580c', true, '疑似二维码').style.pointerEvents = 'none';
-  }
-  for (const hit of state.result?.full_recheck?.unplanned || []) {
-    if (isExtendedField(hit) && hit.bbox) {
-      addBox(hit.bbox, '#b91c1c', true, '重扫发现').style.pointerEvents = 'none';
+  function mark(rect, index, issue) {
+    if (state.focusIndex === index && (state.scope === 'issues') === issue) {
+      rect.classList.add('located');
+      if (issue) rect.classList.add('issue');
     }
+    if (state.manualMode) return;
+    rect.classList.add('locatable');
+    rect.onclick = () => {
+      if (issue) state.scope = 'issues';
+      locateFinding(index, !issue);
+    };
   }
+  state.detections.forEach((d, index) => {
+    const on = state.selected.has(d.id);
+    const color = on ? riskColor(d.risk) : '#8290a3';
+    mark(addBox(d.bbox, color, !on, on ? subtypeLabel(d) : ''), index, false);
+  });
+  recheckRegions(state.result).forEach(({bbox, color, label}, index) => {
+    mark(addBox(bbox, color, true, label), index, true);
+  });
   drawManualBoxes(svg, addBox);
   updateManualTools();
 }
@@ -474,7 +496,7 @@ function metadataComparison(metadata) {
     rows.join('') + '</tbody></table><p>' + status + '</p>';
 }
 
-const manualItems = ['无标签姓名', '换行地址和门牌', '手写签名、印章和批注', '屏幕边缘', '模糊小字', '码区与印刷号码'];
+const manualItems = ['无标签姓名、粘连的长数字', '换行地址和门牌', '手写签名、印章和批注', '屏幕边缘', '模糊小字', '码区与印刷号码'];
 
 function renderChecklist() {
   const list = $('#manualChecklist');
@@ -531,7 +553,7 @@ function renderList() {
     return;
   }
 
-  state.detections.forEach((d) => {
+  state.detections.forEach((d, index) => {
     const on = state.selected.has(d.id);
     const el = document.createElement('div');
     el.className = `item risk-${d.risk} ${on ? 'on' : 'off'}`;
@@ -547,24 +569,20 @@ function renderList() {
         <div class="v">${esc(evidenceLabel(d))}</div>
       </label>
       <button class="mini" type="button" aria-label="定位第 ${list.childElementCount + 1} 项，${esc(subtypeLabel(d))}">定位</button>`;
-    el.querySelector('button').onclick = () => {
-      setView('detect');
-      const [x, y, w, h] = d.bbox;
-      zoomTo(Math.min(4, Math.max(1, Math.floor(0.65 * Math.min(state.width / w, state.height / h)))));
-      const view = $('#viewport');
-      const wrap = $('#wrap');
-      view.scrollTo(
-        (x + w / 2) * wrap.clientWidth / state.width - view.clientWidth / 2,
-        (y + h / 2) * wrap.clientHeight / state.height - view.clientHeight / 2,
-      );
-      view.scrollIntoView({block:'nearest'});
-    };
+    el.querySelector('button').onclick = () => locateFinding(index, true);
     el.querySelector('input').addEventListener('change', (ev) => {
+      const leaving = state.scope === 'keep' && ev.target.checked;
+      const hadFocus = document.activeElement === ev.target;
       if (ev.target.checked) state.selected.add(d.id); else state.selected.delete(d.id);
+      if (leaving && state.focusIndex === index) state.focusIndex = -1;
       bumpRevision('处置决定已变化，旧复检报告已失效');
       // Keep the checkbox itself focused so Space followed by Tab stays in this list.
       el.classList.toggle('on', ev.target.checked);
       el.classList.toggle('off', !ev.target.checked);
+      if (leaving && el.hidden && hadFocus) {
+        const keep = reviewGroups(state).keep;
+        $('#choice-' + (keep.find(i => i > index) ?? keep[0])).focus();
+      }
     });
     list.appendChild(el);
   });
@@ -593,6 +611,8 @@ function invalidateResult(message, item = state) {
   if (!item.result) return;
   revokeExport(item.result);
   item.result = null;
+  clearIssueFocus(item);
+  item.resumeView = 'detect';
   item.approved = false;
   if (item !== state) return;
   for (const id of ['afterImg', 'cmpBefore', 'cmpAfter']) $('#' + id).removeAttribute('src');
@@ -653,7 +673,7 @@ async function process() {
     else if (report.delivery.mode === 'confirm') toast('请先核对预览和复检提示');
     else toast('已生成脱敏副本，原图未被修改');
   } catch (err) {
-    if (batch.length && err.recovery === 'redetect' && analysisId === state.analysisId) {
+    if (err.recovery === 'redetect' && analysisId === state.analysisId) {
       markForRecovery(state, 'redetect');
     }
     toast(err.message, true);
@@ -665,24 +685,30 @@ async function process() {
       $(target).focus();
       $(target).scrollIntoView({block:'nearest'});
     } else if (state.recovery === 'redetect') {
-      focusBatchRow(state);
+      if (batch.length) focusBatchRow(state);
+      else $('#retryAnalysis').focus();
     } else {
       $('#btnProcess').focus?.({preventScroll:true});
     }
   }
 }
 
-function presentOutput(rep) {
+function presentOutput(rep, view = 'after') {
   const preview = canApprove(rep) && rep.output_url;
   $('#tabs').hidden = !preview;
   if (preview) showAfter(rep);
-  setView(preview ? 'after' : 'detect');
+  setView(preview ? view : 'detect');
+}
+
+function retainedNote(rep) {
+  const n = rep.decisions?.retain;
+  return n > 0 ? '本次保留 ' + n + ' 项。' : '';
 }
 
 function confirmExport(rep, action) {
   if (!canApprove(rep)) return false;
   return rep.delivery.mode === 'ready' ||
-    confirm(rep.delivery.reasons.join('，') + '。已核对这张副本并确认' + action + '？');
+    confirm(retainedNote(rep) + rep.delivery.reasons.join('，') + '。已核对这张副本并确认' + action + '？');
 }
 
 function exportRequest(item) {
@@ -723,9 +749,17 @@ async function deliver(rep, kind) {
       toast('已打开本地文件夹');
     }
   } catch (err) {
+    if (state.result === rep && ['redetect', 'regenerate'].includes(err.recovery)) {
+      markForRecovery(state, err.recovery);
+    }
     toast(err.message, true);
   } finally {
     busy(false);
+    if (state.recovery === 'regenerate') $('#btnProcess').focus();
+    if (state.recovery === 'redetect') {
+      if (batch.length) focusBatchRow(state);
+      else $('#retryAnalysis').focus();
+    }
   }
 }
 
@@ -790,7 +824,7 @@ function renderReport(rep) {
     confirm: '请核对预览，确认后方可保存。',
     blocked: '暂停交付。可下载诊断报告。'};
   $('#delivery').className = 'delivery ' + mode;
-  $('#delivery').textContent = [message[mode], ...(rep.delivery?.reasons || [])].join(' ');
+  $('#delivery').textContent = [message[mode], retainedNote(rep), ...(rep.delivery?.reasons || [])].filter(Boolean).join(' ');
   $('#reportActions').hidden = !rep.reports;
   $('#dlImage').hidden = $('#btnReveal').hidden = !canApprove(rep);
   $('#dlImage').textContent = mode === 'confirm' ? '确认并保存副本' : '保存脱敏图';
@@ -806,9 +840,6 @@ function renderReport(rep) {
 }
 
 function showAfter(rep) {
-  const wrap = $('#afterWrap');
-  wrap.style.aspectRatio = `${state.width} / ${state.height}`;
-  wrap.style.maxWidth = `calc(66vh * ${state.width} / ${state.height})`;
   $('#afterImg').src = rep.output_url;
 
   const redact = rep.plan_items;
@@ -830,18 +861,18 @@ function showAfter(rep) {
 }
 
 function showCompare(outputUrl) {
-  const stage = $('#cmpStage');
-  stage.style.aspectRatio = `${state.width} / ${state.height}`;
-  stage.style.maxWidth = `calc(68vh * ${state.width} / ${state.height})`;
   $('#cmpBefore').src = state.info.image_url;
   $('#cmpAfter').src = `${outputUrl}`;
-  $('#cmpRange').value = 50;
-  applyClip(50);
+  $('#cmpRange').value = state.split;
 }
 
 function applyClip(percent) {
-  $('#cmpClip').style.clipPath = `inset(0 ${100 - percent}% 0 0)`;
-  $('#cmpHandle').style.left = `${percent}%`;
+  state.split = percent;
+  const view = $('#viewport');
+  const split = visibleSplit(percent, view.scrollLeft, view.clientWidth, $('#photoStage').clientWidth);
+  $('#cmpClip').style.clipPath = 'inset(0 ' + (100 - split) + '% 0 0)';
+  $('#cmpHandle').style.left = split + '%';
+  $('#cmpRange').setAttribute('aria-valuetext', '原图占当前视野 ' + percent + '%');
 }
 
 /* ---------------- 视图切换 ---------------- */
@@ -858,8 +889,16 @@ function setView(view) {
     t.classList.toggle('active', active);
     t.setAttribute('aria-pressed', String(active));
   });
-  $('#viewport').hidden = view !== 'detect';
-  $('#zoomTools').hidden = !state.detected || view !== 'detect';
+  $('#jumpPanel').textContent = !state.result ? '生成选项' :
+    canApprove(state.result) ? '复检与保存' : '查看暂停原因';
+  $('#wrap').hidden = view !== 'detect';
+  $('#afterWrap').hidden = view !== 'after';
+  $('#cmpStage').hidden = view !== 'compare';
+  $('#zoomTools').hidden = !state.detected;
+  if (state.detected) {
+    $('#viewport').setAttribute('aria-label', {detect:'原图和遮盖区域', after:'处理后预览', compare:'对比原图和处理后预览'}[view]);
+    refreshClip();
+  }
   $('#afterView').hidden = view !== 'after';
   $('#compare').hidden = view !== 'compare';
 }
@@ -878,7 +917,7 @@ async function uploadFiles(files) {
     await openReview(batch[0]);
     return;
   }
-  state = { ...newReview(), title: files[0].name };
+  state = { ...newReview(), title: files[0].name, file: files[0] };
   resetView();
   await detect(files[0]);
 }
@@ -952,9 +991,10 @@ function init() {
   $('#cleanup').onclick = cleanup;
   $('#darkBackdrop').onchange = ev => setBackdrop(state.info?.has_transparency === true, ev.target.checked);
   setupBatch();
+  setupReview();
   $('#zoomIn').onclick = () => zoomTo(state.zoom + 0.5);
   $('#zoomOut').onclick = () => zoomTo(state.zoom - 0.5);
-  $('#zoomReset').onclick = () => zoomTo(1);
+  $('#zoomReset').onclick = () => zoomTo(1, [0.5, 0.5]);
   $('#coverQr').onclick = () => {
     const boxes = state.result?.undecoded_qr || [];
     if (!boxes.length) return;

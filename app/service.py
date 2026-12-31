@@ -191,16 +191,22 @@ class Session:
     def _requested(self, request: dict) -> delivery.Export:
         key = request.get("analysis_id")
         if not isinstance(key, str) or not key:
-            raise ValueError(delivery.STALE)
+            raise delivery.InvalidCopy(delivery.STALE)
         result = self._current(key)
         if result.id != request.get("export_id"):
-            raise ValueError(delivery.STALE)
+            raise delivery.InvalidCopy(delivery.STALE)
         return result
 
     def read_export(self, request: dict, kind: str) -> tuple[Path, bytes]:
         with self.lock:
-            result = self._requested(request)
-            return result.image, result.read(kind, request)
+            key = request.get("analysis_id")
+            if isinstance(key, str) and key and not self._active(key):
+                raise ExpiredAnalysis("检测记录不存在或已过期，请重新检测")
+            try:
+                result = self._requested(request)
+                return result.image, result.read(kind, request)
+            except FileNotFoundError as exc:
+                raise delivery.InvalidCopy(delivery.STALE) from exc
 
     def write_entry(self, item: dict, index: int, archive: zipfile.ZipFile) -> None:
         with self.lock:
