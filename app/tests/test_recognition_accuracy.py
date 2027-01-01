@@ -83,6 +83,42 @@ def test_contact_and_trailing_phone_can_be_selected_independently(prefix, kind):
             service._check_retained_text(boxes, chosen, (640, 160))
 
 
+@pytest.mark.parametrize("plate_first", [True, False])
+@pytest.mark.parametrize("split", [True, False])
+def test_unlabelled_address_and_plate_have_independent_defaults(plate_first, split):
+    address, plate = "星河市青云路28号", "沪B12345"
+    first, last = (plate, address) if plate_first else (address, plate)
+    left = row(first)
+    if split:
+        right = row(last, x=left.bbox[0] + left.bbox[2] + 3)
+        blocks = ocr._merge_same_line([left, right], DEFAULT_CONFIG.ocr)
+    else:
+        blocks = [row(first + " " + last)]
+    assert len(blocks) == 1
+    fields, legacy = match(blocks)
+    assert not legacy
+    assert sorted((d.subtype, d.details["needs_review"]) for d in fields) == [
+        ("license_plate", False), ("postal_address", True)]
+    a, b = sorted(fields, key=lambda d: d.bbox[0])
+    assert a.bbox[0] + a.bbox[2] <= b.bbox[0]
+    if split:
+        assert (a.bbox, b.bbox) == (left.bbox, right.bbox)
+    chosen = {d.id for d in fields if not d.details["needs_review"]}
+    boxes = service._prepare_redaction_boxes([d.to_dict() for d in fields], 600, 100, selected_ids=chosen)
+    service._check_retained_text(boxes, chosen, (600, 100))
+
+
+def test_weak_address_never_bridges_a_plate_or_absorbs_it_on_the_next_line():
+    plate = "沪B12345"
+    fields, _ = match([row("星河市青云路 " + plate + " 28号")])
+    assert [(d.subtype, d.details["needs_review"]) for d in fields] == [("license_plate", False)]
+    fields, _ = match([row("星河市青云路28号"), row(plate + "，3栋201室", y=60)])
+    assert sorted((d.subtype, d.details["needs_review"]) for d in fields) == [
+        ("license_plate", False), ("postal_address", True), ("postal_address", True)]
+    fields, numbers = match([row(PHONE + " 青云路28号 " + plate)])
+    assert sorted(d.subtype for d in fields + numbers) == ["license_plate", "phone", "postal_address"]
+
+
 def test_address_context_does_not_own_an_identifier_on_the_same_line():
     fields, legacy = match([row("星河市青云区朝阳路26号 " + ID)])
     assert not fields
