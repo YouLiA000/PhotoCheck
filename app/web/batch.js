@@ -9,7 +9,12 @@ async function openReview(item) {
     if (!confirm('检测记录已过期。重新检测这张图片会重置它的勾选和补框，是否继续？')) return;
     busy(true, '正在清理旧记录…');
     try {
-      if (!await clearOne(item.analysisId)) throw new Error('旧记录未清除，请关闭占用文件的程序再重试');
+      const status = await cleanupStatus(item.analysisId);
+      if (status === 'unknown') {
+        if (!confirm('本机已查不到旧记录，无法确认旧临时文件是否已清除。仍要用原图重新检测吗？')) return;
+      } else if (status !== 'cleared') {
+        throw new Error('旧记录未清除，请关闭占用文件的程序再重试');
+      }
     } catch (err) {
       toast(err.message, true);
       return;

@@ -75,6 +75,9 @@ In a batch, move to the next unconfirmed photo without approving the current
 one. Returning restores the view, filter and slider for that image. If a file
 changes, regenerate the copy with your edits intact. For an expired analysis,
 confirm before starting detection again and resetting that image's edits.
+If the local service no longer has the record or its cleanup receipt, it asks
+again before proceeding. Continuing does not confirm that old temporary files
+were deleted. If a file is still in use, close the program using it and retry.
 
 The app checks the same export for individual downloads, folder access and
 ZIP inclusion. A result marked `confirm` requires review of retained content,

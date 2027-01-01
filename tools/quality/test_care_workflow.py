@@ -16,6 +16,7 @@ from playwright.sync_api import expect  # noqa: E402
 
 from app import server, service  # noqa: E402
 from app.tests.test_care_export import care_page  # noqa: E402
+from app.tests.test_delivery import evict_cleanup_receipt  # noqa: E402
 from photocheck.detectors.a_engine.core.detect.fields import detect_fields  # noqa: E402
 from photocheck.detectors.a_engine.core.detect.ocr import TextBlock  # noqa: E402
 from photocheck.network_guard import OfflineGuard  # noqa: E402
@@ -231,6 +232,45 @@ def test_narrow_keyboard_review_and_recovery(local_app, tmp_path):
     expect(page.locator("#choice-0")).to_be_checked()
     expect(page.locator("#reviewScope")).to_have_value("all")
     expect(page.locator("#zoomReset")).to_have_text("100%")
+    expect(page.locator("#batch")).to_be_hidden()
+
+
+def test_single_redetect_after_cleanup_receipt_eviction(local_app, tmp_path):
+    page = local_app
+    path = tmp_path / "expired.png"
+    care_page()[0].save(path)
+    page.locator("#file").set_input_files(path)
+    expect(page.locator("#btnProcess")).to_be_enabled(timeout=90000)
+    page.locator("#choice-0").uncheck()
+    key = service.SESSION.last_analysis_id
+    evict_cleanup_receipt(key)
+    page.locator("#btnProcess").click()
+    retry = page.locator("#retryAnalysis")
+    expect(retry).to_be_visible()
+    prompts = []
+
+    def answer(dialog):
+        prompts.append(dialog.message)
+        if len(prompts) == 2:
+            dialog.dismiss()
+        else:
+            dialog.accept()
+
+    page.on("dialog", answer)
+    before = service.SESSION.last_analysis_id
+    with page.expect_response("**/api/cleanup") as response:
+        retry.click()
+    assert response.value.json() == {"cleared": False, "already_cleared": False, "unknown": True}
+    expect(page.locator("main[inert]")).to_have_count(0)
+    expect(retry).to_be_focused()
+    assert len(prompts) == 2 and "无法确认" in prompts[1]
+    assert service.SESSION.last_analysis_id == before
+    retry.click()
+    expect(page.locator("#btnProcess")).to_be_enabled(timeout=90000)
+    assert len(prompts) == 4 and prompts[3] == prompts[1]
+    assert service.SESSION.last_analysis_id not in (key, before)
+    expect(retry).to_be_hidden()
+    expect(page.locator("#choice-0")).to_be_checked()
     expect(page.locator("#batch")).to_be_hidden()
 
 

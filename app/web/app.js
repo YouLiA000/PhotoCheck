@@ -929,12 +929,14 @@ async function releaseCurrent() {
   return clearReviews([state.analysisId], true);
 }
 
-async function clearOne(analysis_id) {
+async function cleanupStatus(analysis_id) {
   const result = await api('/api/cleanup', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({analysis_id}),
   });
-  return result.cleared || result.already_cleared;
+  if (result.cleared === true || result.already_cleared === true) return 'cleared';
+  if (result.unknown === true && result.cleared === false && result.already_cleared === false) return 'unknown';
+  return 'failed';
 }
 
 // Once cleanup starts, some previews may no longer exist. Keep only failed
@@ -948,7 +950,7 @@ async function clearReviews(ids, replacing = false) {
   try {
     for (const analysis_id of ids) {
       try {
-        if (!await clearOne(analysis_id)) pending.push(analysis_id);
+        if (await cleanupStatus(analysis_id) !== 'cleared') pending.push(analysis_id);
       } catch {
         pending.push(analysis_id);
       }

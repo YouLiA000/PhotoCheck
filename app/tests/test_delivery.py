@@ -290,6 +290,42 @@ def test_missing_confirmation_does_not_expire_a_valid_copy(client, example):
     assert client("/api/download", dict(item, confirmed=True))[0] == 200
 
 
+def evict_cleanup_receipt(key):
+    """Keep an old tab open while 24 other synthetic uploads fill both queues."""
+    session = service.SESSION
+    original = session.analyses[key]
+    for n in range(1, 25):
+        other = f"{n:032x}"
+        path = service.UPLOADS / (other + ".jpg")
+        path.write_bytes(b"local-only")
+        session.add(replace(original, id=other, source_id="upload:" + other, path=path))
+    assert key not in session.analyses and key not in session.cleared_ids
+    assert len(session.analyses) == 8 and len(session.cleared_ids) == 16
+
+
+def test_cleanup_distinguishes_evicted_receipt_from_confirmed_deletion(client, records, example):
+    _, item = generate(client, example)
+    evict_cleanup_receipt(records)
+    status, body = client("/api/download", item)
+    assert status == 400 and json.loads(body)["recovery"] == "redetect"
+    for _ in range(2):
+        status, body = client("/api/cleanup", {"analysis_id": records})
+        assert status == 200
+        assert json.loads(body) == {"cleared": False, "already_cleared": False, "unknown": True}
+    status, body = client("/api/cleanup", {"analysis_id": f"{1:032x}"})
+    assert status == 200 and json.loads(body)["already_cleared"]
+    assert len(service.SESSION.analyses) == 8
+
+
+def test_fresh_session_cannot_confirm_or_delete_an_old_upload(client, records, monkeypatch):
+    original = service.SESSION.analyses[records].path
+    monkeypatch.setattr(service, "SESSION", service.Session())
+    status, body = client("/api/cleanup", {"analysis_id": records})
+    assert status == 200 and json.loads(body) == {
+        "cleared": False, "already_cleared": False, "unknown": True}
+    assert original.read_bytes() == b"local-only"
+
+
 def test_expired_detection_requires_a_new_review_and_keeps_cleanup_available(client, records, example):
     _, item = generate(client, example)
     session = service.SESSION
@@ -362,6 +398,8 @@ def test_failed_cleanup_withdraws_source_and_export_until_retry(client, records,
             service.purge_stale_work()
         else:
             assert not service.cleanup_analysis(records)["cleared"]
+        status, body = client("/api/cleanup", {"analysis_id": records})
+        assert status == 200 and json.loads(body) == {"cleared": False}
     assert client(source)[0] >= 400
     assert_expired(client, report, item, example)
     assert service.cleanup_analysis(records)["cleared"]

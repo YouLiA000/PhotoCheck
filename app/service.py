@@ -287,7 +287,12 @@ class Session:
     def cleanup(self, analysis_id: str) -> dict[str, bool]:
         with self.lock:
             if analysis_id not in self.analyses:
-                return {"cleared": False, "already_cleared": analysis_id in self.cleared_ids}
+                # Eviction of a cleanup receipt (or a restart) loses proof of
+                # deletion. Never offer the recovery path for a pending cleanup.
+                known = analysis_id in self.cleared_ids
+                pending = analysis_id in self.closing or analysis_id in self.outputs or analysis_id in self.published
+                return {"cleared": False, "already_cleared": known and not pending,
+                        "unknown": not known and not pending}
             return {"cleared": self._cleanup_locked(analysis_id)}
 
     def _cleanup_locked(self, analysis_id: str, preserve_source: Path | None = None) -> bool:

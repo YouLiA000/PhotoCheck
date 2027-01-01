@@ -218,6 +218,8 @@ test('replacing an image stops on cancellation or failed cleanup', async () => {
   assert.equal(await context.releaseCurrent(), false);
   assert.equal(elements['#cleanupRetry'].hidden, false);
   assert.equal(elements.main.hidden, true);
+  context.api = async () => ({cleared: false, already_cleared: false, unknown: true});
+  assert.equal(await context.releaseCurrent(), false);
   context.api = async () => ({already_cleared: true});
   assert.equal(await context.releaseCurrent(), true);
 });
@@ -435,6 +437,45 @@ test('redetect only after explicit consent and confirmed cleanup, never reuse de
   assert.equal(rows[1].analysisId, null);
   assert.equal(rows[1].approved, false);
   assert.equal(rows[2].approved, true);
+});
+
+test('single redetect distinguishes an unknown record from failed cleanup', async () => {
+  const {context, item} = reviewContext();
+  const file = {};
+  item.file = file;
+  item.manual.push({bbox:[10, 10, 20, 20]});
+  item.selected.add('old');
+  context.resetView = () => {};
+  context.markForRecovery(item, 'redetect');
+  let uploads = 0;
+  context.detect = async f => { assert.equal(f, file); uploads++; };
+  const prompts = [];
+  context.confirm = message => { prompts.push(message); return true; };
+  for (const response of [{cleared:false}, {cleared:false, already_cleared:false}, {}]) {
+    context.api = async () => response;
+    await context.openReview(item);
+    assert.equal(uploads, 0);
+  }
+  assert.equal(prompts.length, 3);
+  context.api = async () => ({cleared:false, already_cleared:false, unknown:true});
+  prompts.length = 0;
+  context.confirm = message => { prompts.push(message); return prompts.length === 1; };
+  await context.openReview(item);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /无法确认/);
+  assert.equal(uploads, 0);
+  assert.equal(item.working, false);
+  assert.equal(item.manual.length, 1);
+  assert.equal(item.selected.size, 1);
+  assert.equal(item.analysisId, 'one');
+  context.confirm = () => true;
+  await context.openReview(item);
+  const fresh = vm.runInContext('state', context);
+  assert.equal(uploads, 1);
+  assert.equal(fresh.selected.size, 0);
+  assert.equal(fresh.manual.length, 0);
+  assert.equal(fresh.analysisId, null);
+  assert.equal(fresh.approved, false);
 });
 
 test('comparison loads on demand and preserves the slider when opened again', () => {
