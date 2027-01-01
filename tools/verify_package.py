@@ -15,7 +15,7 @@ REQUIRED = (
     "使用说明.txt", "项目说明.md", "README.md", "requirements.txt",
     "app/main.py", "app/server.py", "app/selfcheck.py", "app/service.py",
     "app/delivery.py", "app/metadata_review.py", "app/web/batch.js", "app/web/manual.js",
-    "app/web/index.html", "app/web/app.js", "app/web/review.js", "app/web/style.css", "app/samples/samples.json",
+    "app/web/index.html", "app/web/app.js", "app/web/style.css", "app/samples/samples.json",
     "app/samples/demo-02.jpg", "app/samples/demo-03.jpg",
     "app/vendor/photocheck/core/export.py",
     "runtime/python.exe", "runtime/python311.dll", "runtime/msvcr120.dll",

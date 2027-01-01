@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import delivery, service
+from . import service
 
 WEB = Path(__file__).resolve().parent / "web"
 MAX_UPLOAD = 40 * 1024 * 1024
@@ -111,10 +111,6 @@ class Handler(BaseHTTPRequestHandler):
     def _error(self, status: int, message: str) -> None:
         self._json({"error": message}, status)
 
-    def _recovery_error(self, exc: service.ExpiredAnalysis | delivery.InvalidCopy) -> None:
-        recovery = "redetect" if isinstance(exc, service.ExpiredAnalysis) else "regenerate"
-        self._json({"error": _public_error(exc), "recovery": recovery}, HTTPStatus.BAD_REQUEST)
-
     def _read_json(self) -> dict:
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0:
@@ -203,8 +199,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True})
             else:
                 self._error(HTTPStatus.NOT_FOUND, "未知路径")
-        except (service.ExpiredAnalysis, delivery.InvalidCopy) as exc:
-            self._recovery_error(exc)
         except (ValueError, RuntimeError) as exc:
             self._error(HTTPStatus.BAD_REQUEST, _public_error(exc))
         except FileNotFoundError as exc:
@@ -329,8 +323,8 @@ class Handler(BaseHTTPRequestHandler):
         except service.BatchItemError as exc:
             self._json({"error": str(exc), "item_index": exc.index, "recovery": exc.recovery},
                        HTTPStatus.BAD_REQUEST)
-        except (service.ExpiredAnalysis, delivery.InvalidCopy) as exc:
-            self._recovery_error(exc)
+        except service.ExpiredAnalysis as exc:
+            self._json({"error": str(exc), "recovery": "redetect"}, HTTPStatus.BAD_REQUEST)
         except (ValueError, FileNotFoundError, RuntimeError) as exc:
             self._error(HTTPStatus.BAD_REQUEST, _public_error(exc))
         except Exception as exc:  # noqa: BLE001

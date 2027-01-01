@@ -5,8 +5,7 @@ const vm = require('node:vm');
 const {readFileSync} = require('node:fs');
 const {join} = require('node:path');
 
-const source = ['app.js', 'review.js'].map(file =>
-  readFileSync(join(__dirname, '../web', file), 'utf8')).join('\n');
+const source = readFileSync(join(__dirname, '../web/app.js'), 'utf8');
 
 for (const change of ['revision', 'analysisId']) {
   test('discard late result after change to ' + change, async () => {
@@ -218,8 +217,6 @@ test('replacing an image stops on cancellation or failed cleanup', async () => {
   assert.equal(await context.releaseCurrent(), false);
   assert.equal(elements['#cleanupRetry'].hidden, false);
   assert.equal(elements.main.hidden, true);
-  context.api = async () => ({cleared: false, already_cleared: false, unknown: true});
-  assert.equal(await context.releaseCurrent(), false);
   context.api = async () => ({already_cleared: true});
   assert.equal(await context.releaseCurrent(), true);
 });
@@ -439,45 +436,6 @@ test('redetect only after explicit consent and confirmed cleanup, never reuse de
   assert.equal(rows[2].approved, true);
 });
 
-test('single redetect distinguishes an unknown record from failed cleanup', async () => {
-  const {context, item} = reviewContext();
-  const file = {};
-  item.file = file;
-  item.manual.push({bbox:[10, 10, 20, 20]});
-  item.selected.add('old');
-  context.resetView = () => {};
-  context.markForRecovery(item, 'redetect');
-  let uploads = 0;
-  context.detect = async f => { assert.equal(f, file); uploads++; };
-  const prompts = [];
-  context.confirm = message => { prompts.push(message); return true; };
-  for (const response of [{cleared:false}, {cleared:false, already_cleared:false}, {}]) {
-    context.api = async () => response;
-    await context.openReview(item);
-    assert.equal(uploads, 0);
-  }
-  assert.equal(prompts.length, 3);
-  context.api = async () => ({cleared:false, already_cleared:false, unknown:true});
-  prompts.length = 0;
-  context.confirm = message => { prompts.push(message); return prompts.length === 1; };
-  await context.openReview(item);
-  assert.equal(prompts.length, 2);
-  assert.match(prompts[1], /无法确认/);
-  assert.equal(uploads, 0);
-  assert.equal(item.working, false);
-  assert.equal(item.manual.length, 1);
-  assert.equal(item.selected.size, 1);
-  assert.equal(item.analysisId, 'one');
-  context.confirm = () => true;
-  await context.openReview(item);
-  const fresh = vm.runInContext('state', context);
-  assert.equal(uploads, 1);
-  assert.equal(fresh.selected.size, 0);
-  assert.equal(fresh.manual.length, 0);
-  assert.equal(fresh.analysisId, null);
-  assert.equal(fresh.approved, false);
-});
-
 test('comparison loads on demand and preserves the slider when opened again', () => {
   let loads = 0;
   const image = {getAttribute() { return this.src; }};
@@ -622,102 +580,4 @@ test('transparent backdrop is view-only and resets when moving to another photo'
   assert.equal(elements['#backdropTool'].hidden, true);
   assert.equal(classes.size, 0);
   assert.equal(JSON.stringify(context.exportRequest(item)), before);
-});
-
-test('review filters keep original positions and do not change decisions', () => {
-  const {context, item} = reviewContext();
-  item.detections = [
-    {id:'a'}, {id:'b', needs_review:true}, {id:'c'}, {id:'d', needs_review:true},
-  ];
-  item.selected = new Set(['a', 'd']);
-  const groups = context.reviewGroups(item);
-  assert.deepEqual([...groups.all], [0, 1, 2, 3]);
-  assert.deepEqual([...groups.pending], [1, 3]);
-  assert.deepEqual([...groups.keep], [1, 2]);
-  assert.equal(context.stepIndex(groups.pending, -1, -1), 3);
-  assert.equal(context.stepIndex(groups.pending, 3, 1), 1);
-  assert.equal(context.stepIndex(groups.keep, 1, -1), 2);
-  assert.equal(context.stepIndex([], -1, 1), -1);
-  assert.equal(item.revision, 1);
-  assert.deepEqual([...item.selected], ['a', 'd']);
-});
-
-test('locate actionable recheck regions without echoing labels from the report', () => {
-  const {context, item} = reviewContext();
-  Object.assign(item.result, {
-    undecoded_qr:[[10, 20, 30, 40]],
-    qr_text_candidates:[[10, 20, 30, 40], [50, 60, 70, 80]],
-    full_recheck:{unplanned:[{kind:'text', subtype:'phone', field_label:'unused', bbox:[1, 2, 3, 4]}, {subtype:'phone'}]},
-    plan_regions:[{id:'a', bbox:[2, 3, 4, 5]}, {id:'b', bbox:[1, 2, 5, 6]}],
-    checks:[{region_id:'b', status:'passed'}, {region_id:'a', status:'failed'},
-            {region_id:'missing', status:'failed'}],
-  });
-  const issues = context.recheckRegions(item.result);
-  assert.deepEqual(Array.from(issues, x => x.label),
-    ['疑似二维码', '重扫发现 · 文字', '区域复检未通过', '请核对码区']);
-  assert.deepEqual(issues[2].bbox, [2, 3, 4, 5]);
-  assert.equal(context.recheckRegions(null).length, 0);
-  assert.equal(context.recheckRegions({undecoded_qr:[[0, 0, NaN, 9], [0, 2, 0, 8]]}).length, 0);
-});
-
-test('recheck navigation cannot carry stale locations to the next export', () => {
-  const {context, item} = reviewContext();
-  item.scope = 'issues';
-  item.focusIndex = 1;
-  item.approved = true;
-  context.invalidateResult(null);
-  assert.equal(item.scope, 'all');
-  assert.equal(item.focusIndex, -1);
-  assert.equal(item.approved, false);
-  item.scope = 'pending';
-  item.focusIndex = 2;
-  context.clearIssueFocus(item);
-  assert.equal(item.focusIndex, 2);
-});
-
-test('comparison divider stays inside the visible portion at any zoom', () => {
-  const {context} = reviewContext();
-  for (const [visible, total] of [[300, 1200], [800, 1600], [700, 700]]) {
-    for (const scroll of [0, (total - visible) / 2, total - visible]) {
-      for (const percent of [0, 15, 50, 100]) {
-        const split = context.visibleSplit(percent, scroll, visible, total);
-        assert.ok(Math.abs(total * split / 100 - scroll - visible * percent / 100) < 1e-7);
-      }
-    }
-  }
-  assert.equal(context.visibleSplit(40, 0, 700, 350), 40);
-});
-
-test('next unapproved skips the current image, wraps, and never changes ZIP order', () => {
-  const {context, rows} = batchContext();
-  assert.equal(context.nextUnapproved(rows, rows[0]), null);
-  assert.equal(context.nextUnapproved(rows, rows[2]), rows[0]);
-  rows[1].approved = false;
-  assert.equal(context.nextUnapproved(rows, rows[0]), rows[1]);
-  assert.equal(context.nextUnapproved(rows, rows[1]), rows[0]);
-  assert.equal(context.approvedExports().length, 1);
-  assert.equal(context.approvedExports()[0].analysis_id, 'c');
-});
-
-test('only recovery for the current failed single download can revoke its approval', async () => {
-  const {context, item} = reviewContext();
-  context.confirm = () => true;
-  let count = 0;
-  context.markForRecovery = row => {
-    assert.equal(row, item);
-    count++;
-  };
-  context.downloadFile = async () => { throw new Error('try again'); };
-  await context.deliver(item.result, 'image');
-  assert.equal(count, 0);
-  const stale = Object.assign(new Error('expired'), {recovery:'regenerate'});
-  context.downloadFile = async () => {
-    item.result = {...item.result, export_id:'fresh'};
-    throw stale;
-  };
-  await context.deliver(item.result, 'image');
-  assert.equal(count, 0);
-  context.downloadFile = async () => { throw stale; };
-  await context.deliver(item.result, 'image');
-  assert.equal(count, 1);
 });

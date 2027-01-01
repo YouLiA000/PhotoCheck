@@ -214,9 +214,7 @@ USAGE = """PhotoCheck · 照片隐私体检  v1.0
   · 元数据（GPS、时间、设备、软件、缩略图、备注和附加标注等）
   · 复检报告按类别对照原图与副本，隐藏具体值。核验失败时请检查图片并运行自检。
   · 「还需人工查看」只记录本页查看进度，需要遮盖的地方请手动补框。
-  · 「待判断」项默认保留。用画布上方的「待判断」或「保留」逐处核对。筛选不会改变勾选。
-  · 检测、处理后和对比共用缩放位置。对比滑杆只控制眼前看到的范围。
-  · 有坐标的复检提示可从报告定位，补框后请重新生成。请手动检查粘连的长串数字。
+  · 「待判断」项默认保留。点击定位核对原图，勾选后再生成副本。
   · 勾选要擦的内容 → 生成脱敏副本 → 逐区域复检 + 整图重扫
   · 请按报告提示核对预览。暂停交付时只提供诊断报告，请处理提示的问题后重新生成。
 
@@ -331,7 +329,7 @@ def _check_download(port: int, out: Path, opener) -> None:
 
     with opener.open(origin + "/", timeout=10) as page:
         html = page.read()
-    for asset in ("style.css", "app.js", "review.js", "batch.js", "manual.js"):
+    for asset in ("style.css", "app.js", "batch.js", "manual.js"):
         route = "/static/" + asset
         with opener.open(origin + route, timeout=10) as response:
             data = response.read()

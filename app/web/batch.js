@@ -3,42 +3,30 @@
 // Keep File objects in this tab only. Open one image at a time so the local
 // detector never races the export or sends unvisited files to the server.
 async function openReview(item) {
-  const singleRetry = !batch.length && item === state && item.recovery === 'redetect';
-  if (state.working || (!batch.includes(item) && !singleRetry)) return;
+  if (state.working || !batch.includes(item)) return;
   if (item.recovery === 'redetect') {
     if (!confirm('检测记录已过期。重新检测这张图片会重置它的勾选和补框，是否继续？')) return;
     busy(true, '正在清理旧记录…');
     try {
-      const status = await cleanupStatus(item.analysisId);
-      if (status === 'unknown') {
-        if (!confirm('本机已查不到旧记录，无法确认旧临时文件是否已清除。仍要用原图重新检测吗？')) return;
-      } else if (status !== 'cleared') {
-        throw new Error('旧记录未清除，请关闭占用文件的程序再重试');
-      }
+      if (!await clearOne(item.analysisId)) throw new Error('旧记录未清除，请关闭占用文件的程序再重试');
     } catch (err) {
       toast(err.message, true);
       return;
     } finally {
       busy(false);
     }
-    const fresh = {...newReview(), file: item.file, title: item.title,
-                   sourceId: item.file ? null : item.sourceId};
-    if (!singleRetry) batch[batch.indexOf(item)] = fresh;
+    const fresh = {...newReview(), file: item.file, title: item.file.name};
+    batch[batch.indexOf(item)] = fresh;
     item = fresh;
-  }
-  if (state.detected) {
-    state.center = viewCenter();
-    state.resumeView = state.view;
   }
   state = item;
   resetView();
-  if (batch.length) renderBatch();
+  renderBatch();
   if (state.detected) {
     presentReview();
     $('#stageTitle').focus();
   } else {
     await detect(item.file);
-    if (singleRetry) return;
     renderBatch();
     if (item.error) focusBatchRow(item);
   }
@@ -46,15 +34,6 @@ async function openReview(item) {
 
 function canApprove(rep) {
   return !!rep?.export_id && ['ready', 'confirm'].includes(rep.delivery?.mode);
-}
-
-function nextUnapproved(items, current) {
-  const start = items.indexOf(current);
-  for (let step = 1; step < items.length; step++) {
-    const item = items[(start + step) % items.length];
-    if (!item.approved) return item;
-  }
-  return null;
 }
 
 function batchStatus(item) {
@@ -97,7 +76,6 @@ function renderBatch() {
   });
   const count = batch.filter(item => item.approved).length;
   $('#batchCount').textContent = count + ' / ' + batch.length;
-  $('#nextReview').hidden = !nextUnapproved(batch, state);
   $('#saveBatch').disabled = !count;
   $('#saveBatch').textContent = '下载已确认副本 (' + count + ') · ZIP';
   const approve = $('#approve');
@@ -124,19 +102,14 @@ function markForRecovery(item, action) {
     item.detected = false;
     if (item === state) {
       resetView();
-      $('#stageSub').textContent = batch.length ? '请在批次列表中点击这张图片，重新检测。'
-        : '检测记录已过期。重新检测会重置勾选和补框。';
-      if (!batch.length) {
-        $('#retryAnalysis').hidden = false;
-        $('#cleanup').hidden = false;
-      }
+      $('#stageSub').textContent = '请在批次列表中点击这张图片，重新检测。';
     }
   } else if (item === state) {
     drawOverlay();
     reviewNote();
     updateHint();
   }
-  if (batch.length) renderBatch();
+  renderBatch();
 }
 
 async function downloadBatch() {
@@ -170,11 +143,6 @@ function endBatch() {
 }
 
 function setupBatch() {
-  $('#retryAnalysis').onclick = () => openReview(state);
-  $('#nextReview').onclick = () => {
-    const next = nextUnapproved(batch, state);
-    if (next) openReview(next);
-  };
   $('#approve').onclick = toggleApproval;
   $('#saveBatch').onclick = downloadBatch;
   $('#endBatch').onclick = endBatch;

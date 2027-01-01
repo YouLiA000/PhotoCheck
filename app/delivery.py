@@ -13,10 +13,6 @@ STALE = "副本已过期或已清除，请重新生成"
 CHANGED = "副本或报告已变化，请重新生成"
 
 
-class InvalidCopy(ValueError):
-    """A new export is required. Retrying or confirming cannot repair this copy."""
-
-
 def decide(report: dict[str, Any], image_id: str, verification: dict) -> dict[str, Any]:
     """Keep the v4 region state separate from the user-facing overall result."""
     from photocheck.contract import compute_disposal_state
@@ -103,7 +99,7 @@ def _read(path: Path, digest: str, *, collect: bool, sink: BinaryIO | None = Non
                 if sink is not None:
                     sink.write(block)
     if actual.hexdigest() != digest:
-        raise InvalidCopy(CHANGED)
+        raise ValueError(CHANGED)
     return data
 
 
@@ -134,7 +130,7 @@ class Export:
         if kind in {"download", "reveal"}:
             if (type(request.get("revision")) is not int or request["revision"] != self.revision
                     or request.get("sha256") != self.sha256):
-                raise InvalidCopy(STALE)
+                raise ValueError(STALE)
             if self.mode == "confirm" and request.get("confirmed") is not True:
                 raise ValueError("请先核对当前副本并明确确认")
         if kind not in {"txt", "json"} and self.mode not in {"ready", "confirm"}:
