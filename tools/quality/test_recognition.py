@@ -114,6 +114,50 @@ def test_split_phone_export(export_session, monkeypatch):
             assert_solid(source, output, box)
 
 
+def test_default_plate_export_beside_retained_address(export_session, monkeypatch):
+    """Measure actual plate strokes independently of the OCR boxes in both orders."""
+    source = Image.new("RGB", (800, 460), "white")
+    pen = ImageDraw.Draw(source)
+    font = ImageFont.truetype(str(FONT), 40)
+    address, plate = "星河市青云路28号", "沪B12345"
+    cells, plates, addresses = [], [], []
+    for i, (first, last) in enumerate([(address, plate), (plate, address)] * 2):
+        x, y = 50, 20 + 110 * i
+        split = i >= 2
+        w, v = [round(pen.textlength(text, font=font)) for text in (first, last)]
+        right = x + w + (3 if split else round(pen.textlength(" ", font=font)))
+        pen.text((x, y), first, font=font, fill="black")
+        pen.text((right, y), last, font=font, fill="black")
+        if split:
+            cells.extend([ocr.TextBlock(first, (x, y, w, 56), 0.98),
+                          ocr.TextBlock(last, (right, y, v, 56), 0.98)])
+        else:
+            cells.append(ocr.TextBlock(first + " " + last, (x, y, right + v - x, 56), 0.98))
+        for text, left, width in [(first, x, w), (last, right, v)]:
+            if text == plate:
+                plates.append((left, y, left + width, y + 56))
+            else:
+                # The normal safety margin can touch the nearest edge of a 3px gap.
+                addresses.append((left + 12, y, left + width - 12, y + 56))
+    data = BytesIO()
+    source.save(data, "PNG")
+    with monkeypatch.context() as patch:
+        patch.setattr(ocr, "detect_text_blocks", lambda image, cfg: ocr._merge_same_line(cells, cfg))
+        analysis = service.detect_upload(data.getvalue())
+    rows = [r for r in analysis["detections"] if r.get("bbox")]
+    chosen = [r for r in rows if not r["needs_review"]]
+    assert [r["subtype"] for r in chosen] == ["license_plate"] * 4
+    assert [r["subtype"] for r in rows if r["needs_review"]] == ["postal_address"] * 4
+    result = service.process(analysis["source_id"], [r["id"] for r in chosen],
+                             analysis_id=analysis["analysis_id"], method="solid")
+    assert result["delivery"]["mode"] == "confirm"
+    with Image.open(result["output_path"]) as output:
+        for box in plates:
+            assert_solid(source, output, box)
+        for box in addresses:
+            assert source.crop(box).tobytes() == output.crop(box).convert("RGB").tobytes()
+
+
 def test_real_contact_and_phone_selections(export_session):
     """Measure the printed glyphs independently of OCR and the predicted boxes."""
     source = Image.new("RGB", (910, 360), "white")

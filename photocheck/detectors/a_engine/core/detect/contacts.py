@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Sequence
+from typing import Iterator, Sequence
 
 from ..contract import CARE_NAMES, CARE_NUMBERS
 from .entities import find_entities
@@ -44,9 +44,21 @@ def _phone_only(text: str) -> bool:
                for e in find_entities(text))
 
 
-def candidate(i: int, lines: list[str], blocks: Sequence[TextBlock], neighbor: int | None):
+def segments(line: str, plates: Sequence[tuple[int, int]]) -> Iterator[tuple[int, str]]:
+    """Keep original offsets. Never join address clues across a plate."""
+    if not plates:
+        yield 0, line
+        return
+    start = 0
+    for end, following in (*plates, (len(line), len(line))):
+        part = line[start:end].strip(" ,，、\t")
+        if part:
+            yield line.index(part, start, end), part
+        start = following
+
+
+def candidate(line: str, block: TextBlock, neighbor: tuple[str, TextBlock] | None):
     """Return only ranges; short standalone names alone are not enough."""
-    line = lines[i]
     clean = line.strip()
     first = len(line) - len(line.lstrip())
     if not clean or len(clean) > 100:
@@ -73,9 +85,9 @@ def candidate(i: int, lines: list[str], blocks: Sequence[TextBlock], neighbor: i
         return
     if neighbor is None:
         return
-    other = lines[neighbor].strip()
-    x, y, w, h = blocks[i].bbox
-    a, b, _, _ = blocks[neighbor].bbox
+    other = neighbor[0].strip()
+    x, y, w, h = block.bbox
+    a, b, _, _ = neighbor[1].bbox
     if (_NAME.fullmatch(clean) and not _NON_NAME.search(clean) and _phone_only(other)
             and abs(y - b) < h / 2 and 0 <= a - x - w <= 3 * h):
         yield first, first + len(clean), "contact_name"
