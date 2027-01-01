@@ -16,13 +16,18 @@ import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import parse_qs, urlparse
 
 from . import delivery, service
 
 WEB = Path(__file__).resolve().parent / "web"
 MAX_UPLOAD = 40 * 1024 * 1024
+SPOOL_LIMIT = 8 * 1024 * 1024
 PROCESS_SLOT = threading.BoundedSemaphore(1)
+# A slow incoming body must not hold the processing slot or allow a second
+# tab to buffer another 40 MiB before learning that the worker is occupied.
+UPLOAD_SLOT = threading.BoundedSemaphore(1)
 
 # 静态资源的 MIME 显式兜底：mimetypes 在精简便携解释器/部分 Windows 上可能返回 None，
 # 导致 .js/.css 被当成 octet-stream，浏览器拒加载。这里按扩展名锁定最常用的几种。
@@ -80,6 +85,7 @@ def _log_exception(exc: Exception, route: str) -> None:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "PhotoCheck/1.0"
+    timeout = 30  # Socket inactivity only. Detection and verification have no time limit.
 
     # 由 serve() 在绑定之后按真实端口写入；为空表示不做该项校验（直接构造 Handler 的单测场景）。
     allowed_hosts: frozenset[str] = frozenset()
@@ -91,22 +97,32 @@ class Handler(BaseHTTPRequestHandler):
         # 默认实现会往 stderr 刷每条请求，演示时窗口里全是噪音
         return
 
-    def _send(self, status: int, body: bytes, content_type: str) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        if getattr(self, "head_only", False):
-            return
+    def _send(self, status: int, body: bytes | BinaryIO, content_type: str) -> bool:
+        length = len(body) if isinstance(body, bytes) else body.seek(0, 2)
+        if not isinstance(body, bytes):
+            body.seek(0)
         try:
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionAbortedError):
-            pass
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(length))
+            self.send_header("Cache-Control", "no-store")
+            if content_type == "application/zip":
+                self.send_header("Content-Disposition", 'attachment; filename="PhotoCheck.zip"')
+            self.end_headers()
+            if not getattr(self, "head_only", False):
+                if isinstance(body, bytes):
+                    self.wfile.write(body)
+                else:
+                    shutil.copyfileobj(body, self.wfile, length=256 * 1024)
+            return True
+        except OSError:
+            # Never append an error response to a partially sent image or ZIP.
+            self.close_connection = True
+            return False
 
-    def _json(self, payload: dict, status: int = 200) -> None:
-        self._send(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                   "application/json; charset=utf-8")
+    def _json(self, payload: dict, status: int = 200) -> bool:
+        return self._send(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                          "application/json; charset=utf-8")
 
     def _error(self, status: int, message: str) -> None:
         self._json({"error": message}, status)
@@ -115,13 +131,19 @@ class Handler(BaseHTTPRequestHandler):
         recovery = "redetect" if isinstance(exc, service.ExpiredAnalysis) else "regenerate"
         self._json({"error": _public_error(exc), "recovery": recovery}, HTTPStatus.BAD_REQUEST)
 
+    def _read_exact(self, length: int) -> bytes:
+        data = self.rfile.read(length)
+        if len(data) != length:
+            raise ValueError("接收不完整，请重试")
+        return data
+
     def _read_json(self) -> dict:
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0:
             return {}
         if length > MAX_UPLOAD:
             raise ValueError("请求体过大")
-        body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        body = json.loads(self._read_exact(length).decode("utf-8") or "{}")
         if not isinstance(body, dict):
             raise ValueError("请求格式不正确")
         return body
@@ -132,7 +154,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         ctype = (content_type or MIME_TYPES.get(path.suffix.lower())
                  or mimetypes.guess_type(path.name)[0] or "application/octet-stream")
-        self._send(HTTPStatus.OK, path.read_bytes(), ctype)
+        with path.open("rb") as stream:
+            self._send(HTTPStatus.OK, stream, ctype)
 
     # ---- 路由 ----
 
@@ -195,10 +218,16 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("请选择报告格式")
                 request = {"analysis_id": query.get("analysis", [""])[0],
                            "export_id": query.get("export_id", [""])[0]}
-                _, data = service.SESSION.read_export(request, kind)
-                mime = {"txt": "text/plain; charset=utf-8", "json": MIME_TYPES[".json"],
-                        "preview": "image/png" if data.startswith(b"\x89PNG") else "image/jpeg"}
-                self._send(HTTPStatus.OK, data, mime[kind])
+                if kind == "preview":
+                    with tempfile.SpooledTemporaryFile(max_size=SPOOL_LIMIT) as stream:
+                        service.SESSION.read_export(request, kind, sink=stream)
+                        stream.seek(0)
+                        mime = "image/png" if stream.read(4) == b"\x89PNG" else "image/jpeg"
+                        self._send(HTTPStatus.OK, stream, mime)
+                else:
+                    _, data = service.SESSION.read_export(request, kind)
+                    mime = MIME_TYPES[".json"] if kind == "json" else "text/plain; charset=utf-8"
+                    self._send(HTTPStatus.OK, data, mime)
             elif route == "/api/health":
                 self._json({"ok": True})
             else:
@@ -219,27 +248,48 @@ class Handler(BaseHTTPRequestHandler):
         self.head_only = True
         self.do_GET()
 
-    def _download_batch(self, items: list[dict]) -> None:
-        # Finish all checks before sending headers. Close and discard temporary data after sending.
-        with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as stream:
+    def _upload(self, length: int, *, analyze: bool) -> None:
+        if not UPLOAD_SLOT.acquire(blocking=False):
+            self._error(HTTPStatus.TOO_MANY_REQUESTS, "请等待当前上传完成")
+            return
+        try:
+            payload = self._read_exact(length)
+            if analyze:
+                if not PROCESS_SLOT.acquire(blocking=False):
+                    self._error(HTTPStatus.TOO_MANY_REQUESTS, "请等待当前任务完成")
+                    return
+                try:
+                    result = service.detect_upload(payload)
+                finally:
+                    PROCESS_SLOT.release()
+            else:
+                result = {"source_id": service.save_upload("", payload)}
+            del payload
+        finally:
+            UPLOAD_SLOT.release()
+        if not self._json(result):
+            if analyze:
+                service.cleanup_analysis(result["analysis_id"])
+            else:
+                service.resolve_source(result["source_id"]).unlink(missing_ok=True)
+
+    def _download(self, route: str, body: dict) -> None:
+        # Only send from the checked snapshot. Slow readers do not hold the
+        # session or processing lock, and every exit closes the spool.
+        with tempfile.SpooledTemporaryFile(max_size=SPOOL_LIMIT) as stream:
             if not PROCESS_SLOT.acquire(blocking=False):
                 self._error(HTTPStatus.TOO_MANY_REQUESTS, "请等待当前任务完成")
                 return
             try:
-                service.write_batch_zip(items, stream)
+                if route == "/api/batch":
+                    service.write_batch_zip(body.get("items", []), stream)
+                    mime = "application/zip"
+                else:
+                    path, _ = service.SESSION.read_export(body, "download", sink=stream)
+                    mime = MIME_TYPES[path.suffix.lower()]
             finally:
                 PROCESS_SLOT.release()
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "application/zip")
-            self.send_header("Content-Disposition", 'attachment; filename="PhotoCheck.zip"')
-            self.send_header("Content-Length", str(stream.tell()))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            stream.seek(0)
-            try:
-                shutil.copyfileobj(stream, self.wfile)
-            except ConnectionError:
-                pass
+            self._send(HTTPStatus.OK, stream, mime)
 
     def do_POST(self) -> None:  # noqa: N802
         if not self._trusted():
@@ -254,44 +304,26 @@ class Handler(BaseHTTPRequestHandler):
                 if length > MAX_UPLOAD:
                     self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "图片超过 40 MB")
                     return
-                payload = self.rfile.read(length)
-                if route == "/api/analyze-upload":
-                    if not PROCESS_SLOT.acquire(blocking=False):
-                        self._error(HTTPStatus.TOO_MANY_REQUESTS, "请等待当前任务完成")
-                        return
-                    try:
-                        result = service.detect_upload(payload)
-                    finally:
-                        PROCESS_SLOT.release()
-                    self._json(result)
-                    return
-                source = service.save_upload("", payload)
-                self._json({"source_id": source})
+                self._upload(length, analyze=route == "/api/analyze-upload")
                 return
             body = self._read_json()
-            if route == "/api/batch":
-                self._download_batch(body.get("items", []))
+            if route in {"/api/batch", "/api/download"}:
+                self._download(route, body)
             elif route == "/api/revoke":
                 key = body.get("analysis_id")
                 if not isinstance(key, str) or not body.get("export_id"):
                     raise ValueError("缺少结果标识")
                 service.SESSION.revoke(key, body["export_id"])
                 self._json({"ok": True})
-            elif route in {"/api/download", "/api/reveal"}:
+            elif route == "/api/reveal":
                 if not PROCESS_SLOT.acquire(blocking=False):
                     self._error(HTTPStatus.TOO_MANY_REQUESTS, "请等待当前任务完成")
                     return
                 try:
-                    if route == "/api/reveal":
-                        service.reveal_in_explorer(body)
-                    else:
-                        path, data = service.SESSION.read_export(body, "download")
+                    service.reveal_in_explorer(body)
                 finally:
                     PROCESS_SLOT.release()
-                if route == "/api/reveal":
-                    self._json({"opened": True})
-                else:
-                    self._send(HTTPStatus.OK, data, MIME_TYPES[path.suffix.lower()])
+                self._json({"opened": True})
             elif route in {"/api/process", "/api/detect", "/api/cleanup"}:
                 if not PROCESS_SLOT.acquire(blocking=False):
                     self._error(
@@ -323,7 +355,8 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     PROCESS_SLOT.release()
                 # The local evaluation tooling needs the path. The browser does not.
-                self._json({k: v for k, v in result.items() if k != "output_path"})
+                if not self._json({k: v for k, v in result.items() if k != "output_path"}):
+                    service.SESSION.invalidate_results(key, expected_export=result["export_id"])
             else:
                 self._error(HTTPStatus.NOT_FOUND, "未知接口")
         except service.BatchItemError as exc:

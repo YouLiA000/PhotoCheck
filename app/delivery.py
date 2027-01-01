@@ -101,7 +101,8 @@ def _read(path: Path, digest: str, *, collect: bool, sink: BinaryIO | None = Non
             for block in iter(lambda: source.read(256 * 1024), b""):
                 actual.update(block)
                 if sink is not None:
-                    sink.write(block)
+                    if sink.write(block) != len(block):
+                        raise OSError("副本写入不完整")
     if actual.hexdigest() != digest:
         raise InvalidCopy(CHANGED)
     return data
@@ -143,15 +144,19 @@ class Export:
         # after verification to serve a possibly different file.
         evidence = _read(self.json_path, self.json_sha256, collect=kind == "json")
         text = _read(self.txt_path, self.txt_sha256, collect=kind == "txt")
+        # A review-only preview must never put the full copy in the response
+        # stream, even temporarily. A sink is private until every digest passes.
+        review = kind == "preview" and self.mode == "confirm"
+        transfer = kind == "download" or (kind == "preview" and not review)
         image = _read(
-            self.image, self.sha256,
-            collect=kind in {"preview", "download"} and sink is None, sink=sink,
+            self.image, self.sha256, collect=review or (transfer and sink is None),
+            sink=sink if transfer else None,
         )
         if kind == "json":
             return evidence
         if kind == "txt":
             return text
-        if kind == "preview" and self.mode == "confirm":
+        if review:
             from PIL import Image
 
             with Image.open(BytesIO(image)) as opened:
@@ -165,5 +170,9 @@ class Export:
                     pixels.save(preview, "PNG")
                 else:
                     opened.convert("RGB").save(preview, "JPEG", quality=90)
+                if sink is not None:
+                    if sink.write(preview.getbuffer()) != preview.tell():
+                        raise OSError("预览写入不完整")
+                    return b""
                 return preview.getvalue()
         return image

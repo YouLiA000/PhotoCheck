@@ -32,7 +32,23 @@ def to_bgr(image: Any) -> Any:
     from PIL import Image
 
     if isinstance(image, Image.Image):
-        arr = np.array(on_white(image))
+        # Pillow's array protocol materializes a full RGB byte string. Pack
+        # BGR directly into one destination with bounded temporary strips.
+        width, height = image.size
+        result = np.empty((height, width, 3), dtype=np.uint8)
+        if not width or not height:
+            return result
+        rows = max(1, 512 * 1024 // width)
+        for top in range(0, height, rows):
+            bottom = min(height, top + rows)
+            with image.crop((0, top, width, bottom)) as tile:
+                if tile.mode == "RGB" and not tile.has_transparency_data:
+                    raw = tile.tobytes("raw", "BGR")
+                else:
+                    with on_white(tile) as opaque:
+                        raw = opaque.tobytes("raw", "BGR")
+            result[top:bottom] = np.frombuffer(raw, np.uint8).reshape(-1, width, 3)
+        return result
     else:
         arr = np.asarray(image)
         if arr.ndim == 2:
@@ -44,6 +60,45 @@ def to_bgr(image: Any) -> Any:
         else:
             raise ValueError(f"unsupported image array shape: {getattr(arr, 'shape', None)}")
     return np.ascontiguousarray(arr[:, :, ::-1])  # RGB -> BGR
+
+
+class DetectorPixels:
+    """One lazy conversion per analysis. No pixels survive in a shared cache."""
+
+    def __init__(self, image: Any) -> None:
+        self.image = image
+        self._bgr = None
+
+    def full(self) -> Any:
+        if self._bgr is None:
+            self._bgr = to_bgr(self.image)
+            self._bgr.setflags(write=False)
+        return self._bgr
+
+
+def detector_input(image: Any, roi: Sequence[int] | None, *, expand=None):
+    """Return BGR pixels, the original offset and full bounds, including for probes."""
+    from PIL import Image
+
+    if isinstance(image, DetectorPixels):
+        if roi is None:
+            pixels = image.full()
+            return pixels, (0, 0), (pixels.shape[1], pixels.shape[0])
+        image = image.image
+    if roi is not None and isinstance(image, Image.Image) and image.width and image.height:
+        bounds = image.size
+        if expand:
+            roi = expand(roi, *bounds)
+        x, y, w, h = clamp_roi(roi, *bounds)
+        with image.crop((x, y, x + w, y + h)) as tile:
+            return to_bgr(tile), (x, y), bounds
+
+    pixels = to_bgr(image)
+    bounds = (pixels.shape[1], pixels.shape[0])
+    if roi is None or not pixels.size:
+        return pixels, (0, 0), bounds
+    patch, offset = crop(pixels, expand(roi, *bounds) if expand else roi)
+    return patch, offset, bounds
 
 
 def clamp_roi(roi: Sequence[int], width: int, height: int) -> BBox:

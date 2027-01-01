@@ -197,14 +197,14 @@ class Session:
             raise delivery.InvalidCopy(delivery.STALE)
         return result
 
-    def read_export(self, request: dict, kind: str) -> tuple[Path, bytes]:
+    def read_export(self, request: dict, kind: str, *, sink: BinaryIO | None = None) -> tuple[Path, bytes]:
         with self.lock:
             key = request.get("analysis_id")
             if isinstance(key, str) and key and not self._active(key):
                 raise ExpiredAnalysis("检测记录不存在或已过期，请重新检测")
             try:
                 result = self._requested(request)
-                return result.image, result.read(kind, request)
+                return result.image, result.read(kind, request, sink=sink)
             except FileNotFoundError as exc:
                 raise delivery.InvalidCopy(delivery.STALE) from exc
 
@@ -275,9 +275,13 @@ class Session:
             raise FileNotFoundError("这张图的脱敏副本尚未生成，请先生成")
         return path
 
-    def invalidate_results(self, analysis_id: str) -> None:
-        """Never lose the path to an old run if a file is still in use."""
+    def invalidate_results(self, analysis_id: str, *, expected_export: str | None = None) -> None:
+        """A disconnected client can discard only the export it did not receive."""
         with self.lock:
+            if expected_export is not None:
+                current = self.published.get(analysis_id)
+                if current is None or current.id != expected_export:
+                    return
             self.published.pop(analysis_id, None)
             output = self.outputs.get(analysis_id)
             if output is not None and not _remove_output_dir(output.parent, output):
@@ -424,7 +428,15 @@ def save_upload(filename: str, payload: bytes) -> str:
     image_format = _validate_image_bytes(payload)
     key = uuid.uuid4().hex
     suffix = UPLOAD_FORMATS[image_format]
-    (UPLOADS / f"{key}{suffix}").write_bytes(payload)
+    destination = UPLOADS / f"{key}{suffix}"
+    stream = destination.open("xb")
+    try:
+        with stream:
+            if stream.write(payload) != len(payload):
+                raise OSError("上传副本写入不完整")
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
     # 兼容旧调用签名，但不保存用户的原始文件名。
     return f"upload:{key}"
 
@@ -886,7 +898,12 @@ def process(
     out_dir.mkdir(parents=True, exist_ok=False)
 
     started = time.perf_counter()
-    SESSION.set_output(analysis.id, out_dir / ".incomplete")
+    try:
+        SESSION.set_output(analysis.id, out_dir / ".incomplete")
+    except Exception:
+        # Only the new, empty directory belongs to this attempt.
+        out_dir.rmdir()
+        raise
     try:
         with ingest_image(path, exiftool_path=_EXIFTOOL) as ingested:
             if analysis.source_sha256 and ingested.source_sha256 != analysis.source_sha256:
@@ -1223,7 +1240,9 @@ def purge_stale_work(max_age_hours: int = 24) -> int:
     removed = 0
     with SESSION.lock:
         for key, record in list(SESSION.analyses.items()):
-            if record.created_at <= cutoff and SESSION._cleanup_locked(key):
+            # Retry a requested removal even if the tab that requested it
+            # disconnected before receiving the result. Live tasks keep their TTL.
+            if (key in SESSION.closing or record.created_at <= cutoff) and SESSION._cleanup_locked(key):
                 removed += 1
         # A blocked cleanup must remain retryable. The sweep also must not
         # remove an upload that is still shared by a second analysis.

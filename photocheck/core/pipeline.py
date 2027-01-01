@@ -62,6 +62,7 @@ def process_and_export(
                 exiftool_path=exiftool_path,
                 content_probe=content_probe,
                 expected_sha256=exported.output_sha256,
+                release_redacted=True,
             )
         except VerificationError:
             exported.output_path.unlink(missing_ok=True)

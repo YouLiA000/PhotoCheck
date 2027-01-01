@@ -130,6 +130,12 @@ Save copies outside the temporary work folder. Generated files, including
 blocked results, can still be read from the local disk. Records expire after
 24 hours. The app attempts cleanup at startup and hourly while running.
 To remove a record sooner, use the cleanup control and retry if files are busy.
+The hourly sweep also retries previously requested record removals. Uploads
+are received one at a time. Retry an interrupted upload by selecting the file
+again. A valid export can be downloaded again without running detection.
+Image downloads, previews and ZIPs are checked before transmission. Response
+buffers over 8 MiB use a system temporary file, closed on completion or a
+detected disconnect. Closing a tab does not guarantee immediate cleanup.
 
 ```powershell
 python tools\build_app.py --verify-only

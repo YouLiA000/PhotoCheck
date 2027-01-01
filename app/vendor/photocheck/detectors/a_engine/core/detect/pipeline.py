@@ -26,7 +26,7 @@ from ..secret_store import SecretStore
 from . import face as face_det
 from . import ocr as ocr_det
 from . import qr as qr_det
-from ._imgutil import iou
+from ._imgutil import DetectorPixels, iou
 from .entities import blocks_to_detections
 from .fields import detect_fields
 from .standin_loader import describe, load_working_image
@@ -141,6 +141,7 @@ def analyze(
         pil = image
         descriptor = describe(image, image_id or "image-001")
     image_id = descriptor.image_id
+    pixels = DetectorPixels(pil)
 
     detections: list[Detection] = []
     blocks = []
@@ -149,7 +150,7 @@ def analyze(
     if "text" in kinds:
         started = time.perf_counter()
         try:
-            blocks = ocr_det.detect_text_blocks(pil, cfg=cfg.ocr)
+            blocks = ocr_det.detect_text_blocks(pixels, cfg=cfg.ocr)
         except ocr_det.DetectorUnavailable as exc:
             warnings.append(f"OCR unavailable, skipped: {type(exc).__name__}")
         except Exception as exc:  # noqa: BLE001 - one detector must not break the run
@@ -159,7 +160,7 @@ def analyze(
     if "qr" in kinds:
         started = time.perf_counter()
         try:
-            hits = qr_det.detect_qr(pil, cfg=cfg.qr)
+            hits = qr_det.detect_qr(pixels, cfg=cfg.qr)
             detections.extend(qr_det.build_detections(hits, image_id, store=store))
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"QR detection failed, skipped: {type(exc).__name__}")
@@ -188,7 +189,7 @@ def analyze(
     if "face" in kinds:
         started = time.perf_counter()
         try:
-            hits = face_det.detect_faces(pil, cfg=cfg.face)
+            hits = face_det.detect_faces(pixels, cfg=cfg.face)
             detections.extend(face_det.build_detections(hits, image_id))
         except face_det.DetectorUnavailable as exc:
             warnings.append(f"face detection unavailable (recorded as not_applicable, "

@@ -11,6 +11,7 @@ import time
 from contextlib import nullcontext
 from dataclasses import replace
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -450,3 +451,159 @@ def test_restart_sweep_recognizes_both_reports_and_preserves_subfolders(client, 
     service.purge_stale_work()
     assert list(folder.iterdir()) == [mine]
     assert copy.read_bytes() == example.raw
+
+
+def test_verified_streams_do_not_read_whole_export_or_serve_a_changed_copy(client, example, records, monkeypatch):
+    report, item = generate(client, example)
+    photo = service.SESSION.published[records].image
+    original_read = Path.read_bytes
+    sent = []
+    send = server.Handler._send
+
+    def bounded_read(path):
+        assert path != photo
+        return original_read(path)
+
+    def capture(handler, status, body, mime):
+        if status == 200 and mime in ("image/png", "application/zip"):
+            assert not isinstance(body, bytes)
+            sent.append(body)
+        return send(handler, status, body, mime)
+
+    monkeypatch.setattr(server, "SPOOL_LIMIT", 1)
+    monkeypatch.setattr(Path, "read_bytes", bounded_read)
+    monkeypatch.setattr(server.Handler, "_send", capture)
+    assert client(report["output_url"]) == (200, example.raw)
+    assert client("/api/download", item) == (200, example.raw)
+    status, data = client("/api/batch", {"items": [item]})
+    assert status == 200 and ZipFile(BytesIO(data)).read("photo-01.png") == example.raw
+    assert len(sent) == 3
+    photo.write_bytes(example.raw[:-1] + bytes([example.raw[-1] ^ 1]))
+    for route, body in [(report["output_url"], None), ("/api/download", item), ("/api/batch", {"items": [item]})]:
+        status, data = client(route, body)
+        assert status == 400 and json.loads(data)["recovery"] == "regenerate"
+    assert len(sent) == 3 and all(stream.closed for stream in sent)
+
+
+@pytest.mark.parametrize("route", ["/api/download", "/api/batch"])
+def test_interrupted_download_closes_spool_and_preserves_retry(client, example, monkeypatch, route):
+    _, item = generate(client, example)
+    body = item if route == "/api/download" else {"items": [item]}
+    streams = []
+
+    def disconnect(source, target, **kwargs):
+        streams.append(source)
+        raise ConnectionResetError()
+
+    handler = object.__new__(server.Handler)
+    handler.send_response = handler.send_header = handler.end_headers = lambda *args: None
+    handler.wfile = BytesIO()
+    with monkeypatch.context() as patcher:
+        patcher.setattr(server.shutil, "copyfileobj", disconnect)
+        handler._download(route, body)
+    assert handler.close_connection and len(streams) == 1 and streams[0].closed
+    assert client(route, body)[0] == 200
+
+
+def interrupted_post(route, data, extra_length=0):
+    handler = object.__new__(server.Handler)
+    handler._trusted = lambda: True
+    handler.path = route
+    handler.headers = {"Content-Length": str(len(data) + extra_length)}
+    handler.rfile = BytesIO(data)
+    handler.send_response = handler.send_header = handler.end_headers = lambda *args: None
+    handler.wfile = BytesIO()
+    with patch.object(handler.wfile, "write", side_effect=ConnectionResetError()):
+        handler.do_POST()
+    assert handler.close_connection
+
+
+def test_lost_processing_response_discards_only_its_copy(client, example, records):
+    interrupted_post("/api/process", json.dumps(example.request).encode())
+    session = service.SESSION
+    assert records in session.analyses and records not in session.published
+    assert not list(service.OUTPUTS.iterdir())
+    _, old = generate(client, example)
+    _, current = generate(client, example)
+    session.invalidate_results(records, expected_export=old["export_id"])
+    assert client("/api/download", current) == (200, example.raw)
+
+
+@pytest.mark.parametrize("route", ["/api/upload", "/api/analyze-upload"])
+def test_interrupted_upload_keeps_other_records_and_drops_private_copy(records, example, monkeypatch, route):
+    session = service.SESSION
+    before = set(service.UPLOADS.iterdir())
+    calls = []
+
+    def detect(source_id):
+        calls.append(True)
+        session.add(replace(session.analyses[records], id="new", source_id=source_id,
+                            path=service.resolve_source(source_id)))
+        return {"analysis_id": "new"}
+
+    monkeypatch.setattr(service, "detect", detect)
+    with patch.object(service, "save_upload", wraps=service.save_upload) as save:
+        interrupted_post(route, example.raw, extra_length=1)
+        save.assert_not_called()
+        interrupted_post(route, example.raw)
+        save.assert_called_once()
+    assert len(calls) == int(route.endswith("analyze-upload"))
+    assert set(service.UPLOADS.iterdir()) == before and list(session.analyses) == [records]
+
+
+def test_busy_upload_rejected_before_buffering_and_truncated_body_releases_slot(records):
+    handler = object.__new__(server.Handler)
+    handler.rfile = BytesIO(b"partial")
+    with server.UPLOAD_SLOT, patch.object(handler, "_error") as error:
+        handler._upload(100, analyze=True)
+        assert error.call_args.args[0] == 429 and handler.rfile.tell() == 0
+    with pytest.raises(ValueError, match="接收不完整"):
+        handler._upload(100, analyze=True)
+    assert server.UPLOAD_SLOT.acquire(blocking=False)
+    server.UPLOAD_SLOT.release()
+    assert list(service.SESSION.analyses) == [records]
+
+
+def test_sweep_retries_interrupted_cleanup_without_expiring_a_live_neighbor(client, records, example):
+    generate(client, example)
+    session = service.SESSION
+    live = replace(session.analyses[records], id="also-open")
+    session.add(live)
+    with patch.object(service, "_remove_output_dir", return_value=False):
+        assert not service.cleanup_analysis(records)["cleared"]
+        assert service.purge_stale_work() == 0
+    assert service.purge_stale_work() == 1
+    assert service.cleanup_analysis(records)["already_cleared"]
+    assert session.get(live.source_id, live.id) == live and live.path.is_file()
+    assert not list(service.OUTPUTS.iterdir())
+
+
+def test_incomplete_upload_write_and_collision_never_remove_existing_files(records, example, monkeypatch):
+    original = service.SESSION.analyses[records].path
+    before = set(service.UPLOADS.iterdir())
+    real_open = Path.open
+
+    def short_write(path, mode="r", *args, **kwargs):
+        stream = real_open(path, mode, *args, **kwargs)
+        if mode == "xb":
+            write = stream.write
+            stream.write = lambda data: write(data[:3])
+        return stream
+
+    monkeypatch.setattr(Path, "open", short_write)
+    with pytest.raises(OSError):
+        service.save_upload("", example.raw)
+    assert set(service.UPLOADS.iterdir()) == before
+    old = original.with_suffix(".png")
+    old.write_bytes(b"keep")
+    monkeypatch.setattr(service.uuid, "uuid4", lambda: SimpleNamespace(hex=records))
+    with pytest.raises(FileExistsError):
+        service.save_upload("", example.raw)
+    assert old.read_bytes() == b"keep"
+
+
+def test_registration_failure_leaves_no_run_directory(records, example):
+    with patch.object(service.SESSION, "set_output", side_effect=RuntimeError("expired")):
+        with pytest.raises(RuntimeError):
+            service.process(**example.request)
+    assert not list(service.OUTPUTS.iterdir())
