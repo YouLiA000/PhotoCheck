@@ -19,6 +19,7 @@ keeps a single 1600px pass. Recall decides, not the default.
 
 from __future__ import annotations
 
+import re
 import threading
 from dataclasses import dataclass
 from typing import Any, Sequence
@@ -45,6 +46,8 @@ class TextBlock:
     text: str
     bbox: BBox
     score: float
+    # Half-open character ranges and original coordinates for joined OCR cells.
+    parts: tuple[tuple[int, int, BBox], ...] = ()
 
 
 _ENGINES: dict[tuple[int, int, bool], Any] = {}
@@ -114,6 +117,11 @@ def _clahe_gray_bgr(arr: Any) -> Any:
     import cv2
 
     gray = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
+    # Pale print and washed-out scans can occupy just a few gray levels.
+    # Limit stretching to genuinely narrow ranges; avoid amplifying flat noise.
+    low, high, _, _ = cv2.minMaxLoc(gray)
+    if 4 <= high - low < 42:
+        gray = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
     enhanced = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
     return cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR)
 
@@ -148,18 +156,59 @@ def _join_text(left: str, right: str) -> str:
 
 
 def _dedupe(blocks: list[TextBlock], iou_thr: float) -> list[TextBlock]:
-    """Deduplicate dual-scale results: keep the higher score, drop heavy overlap."""
+    """Compare overlapping readings. Do not manufacture digits or flip text."""
     kept: list[TextBlock] = []
     for blk in sorted(blocks, key=lambda b: b.score, reverse=True):
         drop = False
-        for k in kept:
+        for idx, k in enumerate(kept):
             iou = _iou(blk.bbox, k.bbox)
             if iou >= iou_thr or (blk.text == k.text and iou >= 0.3):
+                # The 180-degree classifier can invert a run of repeated
+                # digits and put a check letter at the wrong end. Use the
+                # actual alternate reading only on a close, confident tie.
+                if (iou >= 0.6 and blk.score >= max(0.90, k.score - 0.05)
+                        and _union(blk.bbox, k.bbox)[2] <= 1.1 * min(k.bbox[2], blk.bbox[2])
+                        and re.fullmatch(r"[Xx]\d{17}", k.text)
+                        and re.fullmatch(r"\d{17}[Xx]", blk.text)):
+                    kept[idx] = TextBlock(blk.text, _union(blk.bbox, k.bbox), blk.score)
                 drop = True
                 break
         if not drop:
             kept.append(blk)
     return kept
+
+
+def _adjacent(left: TextBlock, right: TextBlock, cfg: OcrConfig) -> bool:
+    gap = right.bbox[0] - (left.bbox[0] + left.bbox[2])
+    return gap <= cfg.line_gap_ratio * (left.bbox[2] / max(1, len(left.text)))
+
+
+def _join_blocks(left: TextBlock, right: TextBlock) -> TextBlock:
+    joined = _join_text(left.text, right.text)
+    parts = left.parts or ((0, len(left.text), left.bbox),)
+    return TextBlock(joined, _union(left.bbox, right.bbox), max(left.score, right.score),
+                     (*parts, (len(joined) - len(right.text), len(joined), right.bbox)))
+
+
+def _separate_identifiers(left: str, line: list[TextBlock], index: int, cfg: OcrConfig) -> bool:
+    """Look ahead across adjacent cells before appending a second number's first digits."""
+    if len(left) < 11:
+        return False
+    from .entities import find_entities, normalize_with_index
+
+    _, positions = normalize_with_index(left)
+    if not positions or not any(hit.end == positions[-1] for hit in find_entities(left)):
+        return False
+    right = line[index]
+    while True:
+        _, positions = normalize_with_index(right.text)
+        if positions and any(hit.start == positions[0] for hit in find_entities(right.text)):
+            return True
+        # No supported phone or ID needs more than 18 normalized characters.
+        index += 1
+        if len(positions) >= 18 or index == len(line) or not _adjacent(right, line[index], cfg):
+            return False
+        right = _join_blocks(right, line[index])
 
 
 def _merge_same_line(blocks: list[TextBlock], cfg: OcrConfig) -> list[TextBlock]:
@@ -191,20 +240,47 @@ def _merge_same_line(blocks: list[TextBlock], cfg: OcrConfig) -> list[TextBlock]
     for line in lines:
         line.sort(key=lambda b: b.bbox[0])
         cur = line[0]
-        for nxt in line[1:]:
-            gap = nxt.bbox[0] - (cur.bbox[0] + cur.bbox[2])
-            char_w = cur.bbox[2] / max(1, len(cur.text))
-            if gap <= cfg.line_gap_ratio * char_w:
-                cur = TextBlock(
-                    text=_join_text(cur.text, nxt.text),
-                    bbox=_union(cur.bbox, nxt.bbox),
-                    score=max(cur.score, nxt.score),
-                )
+        for index, nxt in enumerate(line[1:], 1):
+            if _adjacent(cur, nxt, cfg) and not _separate_identifiers(cur.text, line, index, cfg):
+                cur = _join_blocks(cur, nxt)
             else:
                 merged.append(cur)
                 cur = nxt
         merged.append(cur)
     return merged
+
+
+def _recover_digit_gap(block: TextBlock, arr: Any) -> TextBlock:
+    """Recover whitespace omitted by OCR between a CJK prefix and trailing digits."""
+    if block.parts:
+        return block
+    match = re.search(r"[\u3400-\u9fff](\s*)(1[3-9][0-9]{9})$", block.text)
+    if not match:
+        return block
+
+    import cv2
+    import numpy as np
+
+    x, y, w, h = block.bbox
+    gray = cv2.cvtColor(arr[y:y+h, x:x+w], cv2.COLOR_BGR2GRAY)
+    if np.median(gray) < 180 or int(gray.max()) - int(gray.min()) < 80:
+        return block
+    # Require eleven separate, regularly spaced digit columns. Do not split
+    # at an arbitrary gap inside a name or street address.
+    ink = (gray < 160).any(axis=0)
+    runs = np.flatnonzero(np.diff(np.r_[False, ink, False])).reshape(-1, 2)
+    if len(runs) < 12:
+        return block
+    steps = np.diff(runs[-11:].mean(axis=1))
+    pitch = np.median(steps)
+    end, start = int(runs[-12, 1]), int(runs[-11, 0])
+    if (steps.min() < 0.7 * pitch or steps.max() > 1.3 * pitch
+            or start - end < 0.5 * pitch or start - end > 2 * pitch):
+        return block
+    return TextBlock(block.text, block.bbox, block.score, (
+        (0, match.start(1), (x, y, end, h)),
+        (match.start(2), len(block.text), (x + start, y, w - start, h)),
+    ))
 
 
 def _run_engine(arr: Any, cfg: OcrConfig) -> list[tuple[Any, str, float]]:
@@ -274,5 +350,7 @@ def detect_text_blocks(
 
     blocks = [b for b in _dedupe(raw, cfg.merge_iou) if b.score >= cfg.min_score]
     blocks = _merge_same_line(blocks, cfg)
+    if roi is None:
+        blocks = [_recover_digit_gap(block, arr) for block in blocks]
     blocks.sort(key=lambda b: (b.bbox[1], b.bbox[0]))
     return blocks

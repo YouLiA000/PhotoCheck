@@ -62,6 +62,8 @@ def decide(report: dict[str, Any], image_id: str, verification: dict) -> dict[st
             reasons.append("元数据核验记录不完整，请重新检测并生成副本")
 
     blocked = bool(reasons)
+    if report.get("qr_text_candidates"):
+        reasons.append("疑似码区呈多行文字，请对照检测图确认是否含二维码")
     if not blocked:
         if state == "pending":
             reasons.append("部分区域需要人工复核")

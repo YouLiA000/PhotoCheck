@@ -23,6 +23,7 @@ from ..config import DEFAULT_CONFIG, QrConfig
 from ..contract import BBox, ContractError, Detection
 from ..secret_store import SecretStore
 from ._imgutil import crop, iou, to_bgr
+from .linear import rectified, regular_modules
 from .qr_classify import classify
 from .qr_evidence import count_finder_patterns, has_qr_evidence
 
@@ -290,9 +291,19 @@ def _decode_cv2(
 def _dedupe(hits: list[QRHit], iou_thr: float) -> list[QRHit]:
     """Keep one hit per code when variants or both decoders agree: decodable wins."""
     kept: list[QRHit] = []
-    for hit in sorted(hits, key=lambda h: (h.decodable, h.payload is not None), reverse=True):
+    # Some decoders return only a thin successful scanline through a
+    # slanted barcode. Prefer the complete footprint for the same payload.
+    for hit in sorted(hits, key=lambda h: (h.decodable, h.payload is not None, h.bbox[2] * h.bbox[3]),
+                      reverse=True):
         dup = False
         for k in kept:
+            if (hit.symbology != "QRCODE" and k.symbology != "QRCODE"
+                    and (not hit.decodable or hit.payload == k.payload)):
+                x, y, w, h = hit.bbox
+                a, b, width, height = k.bbox
+                if a <= x and b <= y and x + w <= a + width and y + h <= b + height:
+                    dup = True
+                    break
             if iou(hit.bbox, k.bbox) >= iou_thr:
                 dup = True
                 break
@@ -342,6 +353,14 @@ def _stripe_candidates(arr: Any, offset: tuple[int, int], bounds: tuple[int, int
     gray = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
     _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
     hits = []
+    for strip, box in rectified(gray, binary, scale, offset, bounds):
+        shape = (strip.shape[1], strip.shape[0])
+        decoded = _decode_pyzbar(strip, 1, (0, 0), shape) if pyzbar_available() else []
+        linear = [h for h in decoded if h.symbology in _ONE_D_BARCODES and h.decodable]
+        if len(linear) == 1 and linear[0].bbox[2] >= 0.55 * shape[0]:
+            hits.append(QRHit(linear[0].payload, box, True, linear[0].symbology))
+        elif not decoded and regular_modules(strip):
+            hits.append(QRHit(None, box, False, "LINEAR"))
     for rotated, mask in enumerate((binary, binary.T.copy())):
         bars = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((23, 1), np.uint8))
         joined = cv2.morphologyEx(bars, cv2.MORPH_CLOSE, np.ones((1, 35), np.uint8))

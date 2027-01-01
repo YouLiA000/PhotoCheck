@@ -326,6 +326,16 @@ test('travel references and codes are independent and mixed choices are visible'
   assert.match(context.evidenceLabel({subtype:'license_plate',basis:'format'}), /车牌/);
 });
 
+test('contact context stays optional with specific evidence', () => {
+  const {context} = reviewContext();
+  const items = ['contact_name', 'postal_address', 'tracking'].map((subtype, id) =>
+    ({id, subtype, basis:'format', needs_review:true, evidence:'ocr_rule'}));
+  assert.equal(context.initialSelection(items).size, 0);
+  assert.match(context.evidenceLabel(items[0]), /靠近手机号/);
+  assert.match(context.evidenceLabel(items[1]), /地址/);
+  assert.match(context.evidenceLabel(items[2]), /同页编号/);
+});
+
 test('care form repeats need review and never toggle the labelled copies or code', () => {
   const {context} = reviewContext();
   const items = [
