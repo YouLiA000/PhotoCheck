@@ -34,6 +34,7 @@
       <h2>逐张检查 <span id="batchCount" class="badge"></span></h2>
       <p class="sub">逐张查看并确认副本，再一起保存。刷新会丢失本批次的编辑和勾选。</p>
       <div id="batchList"></div>
+      <button id="nextReview" class="mini">下一张未确认</button>
       <button id="saveBatch" class="primary" disabled>下载 ZIP</button>
       <button id="endBatch" class="mini">结束并清除本批次</button>
     </section>
@@ -94,6 +95,22 @@
       </div>
     </div>
 
+    <button class="mini" id="retryAnalysis" hidden>重新检测这张图片</button>
+    <div id="reviewBar" role="group" aria-label="逐项复核" hidden>
+      <select id="reviewScope" aria-label="复核范围">
+        <option value="all">全部</option>
+        <option value="pending">待判断</option>
+        <option value="keep">保留</option>
+        <option value="issues">复检</option>
+      </select>
+      <div class="stepper">
+        <button class="mini" id="prevFinding" aria-label="上一处" title="上一处">‹</button>
+        <span id="reviewIndex"></span>
+        <button class="mini" id="nextFinding" aria-label="下一处" title="下一处">›</button>
+      </div>
+      <span id="reviewCurrent" role="status" aria-atomic="true"></span>
+      <button class="mini" id="reviewAction" hidden></button>
+    </div>
     <div id="reviewNote" class="list-note" role="status" hidden></div>
     <div id="manualTools" hidden>
       <span id="manualKeys">拖动空白处画框，拖框移动，拖角缩放。键盘可添加实心框，在画布上用方向键移动，按住 Shift 调整大小，Ctrl 加速，PageUp / PageDown 切换框，Esc 退出。</span>
@@ -102,39 +119,37 @@
       <span id="boxStatus" role="status"></span>
     </div>
     <div id="viewport" role="group" aria-label="原图和遮盖区域">
-    <div class="canvas-wrap" id="wrap">
-      <img id="stageImg" alt="原图" hidden>
-      <svg id="overlay" preserveAspectRatio="none"></svg>
-      <div class="placeholder" id="placeholder">
-        <div class="ph-icon">◈</div>
-        <p>还没有选图</p>
+      <div id="photoStage">
+        <div class="canvas-wrap" id="wrap">
+          <img id="stageImg" alt="原图" hidden>
+          <svg id="overlay" preserveAspectRatio="none"></svg>
+          <div class="placeholder" id="placeholder">
+            <div class="ph-icon">◈</div>
+            <p>还没有选图</p>
+          </div>
+        </div>
+        <div class="after-wrap" id="afterWrap" hidden><img id="afterImg" alt="处理后的图片"></div>
+        <div class="cmp-stage" id="cmpStage" hidden>
+          <img id="cmpAfter" alt="处理后">
+          <div class="cmp-clip" id="cmpClip"><img id="cmpBefore" alt="原图"></div>
+          <div class="cmp-handle" id="cmpHandle"></div>
+        </div>
       </div>
     </div>
-
+    <div class="compare" id="compare" hidden>
+      <span>原图</span>
+      <input type="range" id="cmpRange" aria-label="当前视野中原图占比" min="0" max="100" value="50">
+      <span>处理后</span>
     </div>
     <div id="zoomTools" hidden>
       <button class="mini" id="zoomOut" aria-label="缩小">−</button>
       <button class="mini" id="zoomReset" title="恢复适应窗口">100%</button>
       <button class="mini" id="zoomIn" aria-label="放大">＋</button>
+      <button class="mini" id="jumpPanel">生成选项</button>
       <button class="mini" id="coverQr" hidden>实心补框所有橙色虚线码区</button>
     </div>
-    <!-- 处理后整图：生成完默认看这个。第一眼必须看到"该盖的都盖住了" -->
     <div class="after" id="afterView" hidden>
       <div class="after-cap" id="afterCap"></div>
-      <div class="after-wrap" id="afterWrap"><img id="afterImg" alt="处理后的图片"></div>
-    </div>
-
-    <!-- 对比视图 -->
-    <div class="compare" id="compare" hidden>
-      <div class="cmp-stage" id="cmpStage">
-        <img id="cmpAfter" alt="处理后">
-        <div class="cmp-clip" id="cmpClip"><img id="cmpBefore" alt="原图"></div>
-        <div class="cmp-handle" id="cmpHandle"></div>
-        <span class="cmp-tag left">原图</span>
-        <span class="cmp-tag right">处理后</span>
-      </div>
-      <input type="range" id="cmpRange" aria-label="对比图中原图占比" min="0" max="100" value="50">
-      <div class="cmp-hint">左侧为原图，右侧为处理后。拖动滑杆或使用方向键调整。</div>
     </div>
 
     <div class="stage-foot">
@@ -156,6 +171,7 @@
         <span class="badge" id="countBadge">0</span>
       </div>
       <p class="sub" id="metaNote"></p>
+      <button class="mini" id="clearFilter" hidden>显示全部</button>
       <div class="list" id="list">
         <div class="empty">检出结果会出现在这里</div>
       </div>
@@ -189,17 +205,18 @@
         <span class="state" id="stateBadge">—</span>
       </div>
       <div class="delivery" id="delivery" role="status"></div>
+      <button class="mini" id="locateIssues" hidden>定位复检区域</button>
       <button id="approve" class="mini" hidden>确认加入 ZIP</button>
-      <div id="metadataComparison"></div>
-      <div class="kv" id="reportKv"></div>
-      <div class="checks" id="reportChecks"></div>
-      <div class="export" id="reportExport"></div>
       <div class="report-actions" id="reportActions" hidden>
         <button type="button" class="mini" id="dlImage">保存脱敏图</button>
         <button type="button" class="mini" id="dlTxt">下载报告（TXT）</button>
         <button type="button" class="mini" id="dlJson">JSON</button>
         <button class="mini" id="btnReveal" type="button">在文件夹中显示</button>
       </div>
+      <div id="metadataComparison"></div>
+      <div class="kv" id="reportKv"></div>
+      <div class="checks" id="reportChecks"></div>
+      <div class="export" id="reportExport"></div>
     </section>
   </aside>
 </main>
@@ -207,6 +224,7 @@
 <div class="toast" id="toast" role="status" aria-atomic="true"></div>
 <div class="visually-hidden" id="progress" role="status"></div>
 <script src="/static/app.js"></script>
+<script src="/static/review.js"></script>
 <script src="/static/batch.js"></script>
 <script src="/static/manual.js"></script>
 </body>
