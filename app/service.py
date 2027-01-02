@@ -197,14 +197,14 @@ class Session:
             raise delivery.InvalidCopy(delivery.STALE)
         return result
 
-    def read_export(self, request: dict, kind: str) -> tuple[Path, bytes]:
+    def read_export(self, request: dict, kind: str, *, sink: BinaryIO | None = None) -> tuple[Path, bytes]:
         with self.lock:
             key = request.get("analysis_id")
             if isinstance(key, str) and key and not self._active(key):
                 raise ExpiredAnalysis("检测记录不存在或已过期，请重新检测")
             try:
                 result = self._requested(request)
-                return result.image, result.read(kind, request)
+                return result.image, result.read(kind, request, sink=sink)
             except FileNotFoundError as exc:
                 raise delivery.InvalidCopy(delivery.STALE) from exc
 
@@ -275,14 +275,25 @@ class Session:
             raise FileNotFoundError("这张图的脱敏副本尚未生成，请先生成")
         return path
 
-    def invalidate_results(self, analysis_id: str) -> None:
-        """Never lose the path to an old run if a file is still in use."""
+    def invalidate_results(self, analysis_id: str, *, expected_export: str | None = None) -> None:
+        """A disconnected client can discard only the export it did not receive."""
         with self.lock:
+            if expected_export is not None:
+                current = self.published.get(analysis_id)
+                if current is None or current.id != expected_export:
+                    return
             self.published.pop(analysis_id, None)
             output = self.outputs.get(analysis_id)
             if output is not None and not _remove_output_dir(output.parent, output):
                 raise RuntimeError("上次导出清理失败，请关闭占用文件的程序后重试")
             self.outputs.pop(analysis_id, None)
+
+    def discard_undelivered_detection(self, analysis_id: str) -> None:
+        """A failed /api/detect response never transferred ownership of the upload."""
+        with self.lock:
+            analysis = self.analyses.get(analysis_id)
+            if analysis is not None:
+                self._cleanup_locked(analysis_id, preserve_source=analysis.path, remember=False)
 
     def cleanup(self, analysis_id: str) -> dict[str, bool]:
         with self.lock:
@@ -295,7 +306,9 @@ class Session:
                         "unknown": not known and not pending}
             return {"cleared": self._cleanup_locked(analysis_id)}
 
-    def _cleanup_locked(self, analysis_id: str, preserve_source: Path | None = None) -> bool:
+    def _cleanup_locked(
+        self, analysis_id: str, preserve_source: Path | None = None, *, remember: bool = True,
+    ) -> bool:
         """Revoke immediately. Retain cleanup targets on partial failure."""
         analysis = self.analyses[analysis_id]
         self.closing.add(analysis_id)
@@ -325,9 +338,10 @@ class Session:
         self.decision_fingerprints.pop(analysis_id, None)
         if self.last_analysis_id == analysis_id:
             self.last_analysis_id = next(reversed(self.analyses), None)
-        self.cleared_ids[analysis_id] = None
-        if len(self.cleared_ids) > 2 * self.max_analyses:
-            self.cleared_ids.popitem(last=False)
+        if remember:
+            self.cleared_ids[analysis_id] = None
+            if len(self.cleared_ids) > 2 * self.max_analyses:
+                self.cleared_ids.popitem(last=False)
         return True
 
     def clear(self) -> None:
@@ -364,6 +378,13 @@ def samples() -> list[dict[str, str]]:
     return items
 
 
+UPLOAD_FORMATS = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "BMP": ".bmp"}
+
+
+def _upload_paths(key: str) -> list[Path]:
+    return [UPLOADS / f"{key}{suffix}" for suffix in UPLOAD_FORMATS.values()]
+
+
 def resolve_source(source_id: str) -> Path:
     """``sample:xxx`` / ``upload:xxx`` → 实际文件路径。"""
     kind, _, key = source_id.partition(":")
@@ -377,16 +398,16 @@ def resolve_source(source_id: str) -> Path:
     if kind == "upload":
         if not re.fullmatch(r"[0-9a-f]{32}", key):
             raise ValueError("上传标识不合法")
-        for suffix in (".jpg", ".png", ".webp", ".bmp"):
-            path = UPLOADS / f"{key}{suffix}"
-            if path.is_file() and _plain_child(path, UPLOADS):
-                return path
+        matches = [path for path in _upload_paths(key) if path.is_file() and _plain_child(path, UPLOADS)]
+        if len(matches) > 1:
+            raise ValueError("上传标识冲突，请重新上传")
+        if matches:
+            return matches[0]
         raise FileNotFoundError("上传文件不存在或已清除")
     raise ValueError("来源格式不合法")
 
 
 MAX_IMAGE_PIXELS = 50_000_000
-UPLOAD_FORMATS = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "BMP": ".bmp"}
 
 
 def _validate_image_bytes(payload: bytes) -> str:
@@ -421,12 +442,35 @@ def _validate_image_bytes(payload: bytes) -> str:
 
 def save_upload(filename: str, payload: bytes) -> str:
     """按真实格式保存上传副本，文件名和扩展名均不作为可信输入。"""
+    # Keep the existing interface without storing the caller's filename.
+    return store_upload(payload)[0]
+
+
+def store_upload(payload: bytes) -> tuple[str, Path]:
+    """Return the private path for rollback. Only the source ID goes to the client."""
     image_format = _validate_image_bytes(payload)
     key = uuid.uuid4().hex
     suffix = UPLOAD_FORMATS[image_format]
-    (UPLOADS / f"{key}{suffix}").write_bytes(payload)
-    # 兼容旧调用签名，但不保存用户的原始文件名。
-    return f"upload:{key}"
+    destination = UPLOADS / f"{key}{suffix}"
+    stream = destination.open("xb")
+    try:
+        with stream:
+            # Claim our own suffix exclusively first. Concurrent writers of a
+            # different format must also see this claim before committing.
+            for sibling in [*_upload_paths(key), destination.with_suffix(".name")]:
+                if sibling == destination:
+                    continue
+                try:
+                    sibling.lstat()
+                except FileNotFoundError:
+                    continue
+                raise FileExistsError("上传标识冲突，请重新上传")
+            if stream.write(payload) != len(payload):
+                raise OSError("上传副本写入不完整")
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
+    return f"upload:{key}", destination
 
 
 # --------------------------------------------------------------------------
@@ -465,8 +509,7 @@ def _public_detection(item: dict[str, Any]) -> dict[str, Any]:
 
 def detect_upload(payload: bytes) -> dict[str, Any]:
     """Do not leave an untracked original if detection fails."""
-    source_id = save_upload("", payload)
-    source = resolve_source(source_id)
+    source_id, source = store_upload(payload)
     try:
         return detect(source_id)
     except Exception:
@@ -886,7 +929,12 @@ def process(
     out_dir.mkdir(parents=True, exist_ok=False)
 
     started = time.perf_counter()
-    SESSION.set_output(analysis.id, out_dir / ".incomplete")
+    try:
+        SESSION.set_output(analysis.id, out_dir / ".incomplete")
+    except Exception:
+        # Only the new, empty directory belongs to this attempt.
+        out_dir.rmdir()
+        raise
     try:
         with ingest_image(path, exiftool_path=_EXIFTOOL) as ingested:
             if analysis.source_sha256 and ingested.source_sha256 != analysis.source_sha256:
@@ -1223,7 +1271,9 @@ def purge_stale_work(max_age_hours: int = 24) -> int:
     removed = 0
     with SESSION.lock:
         for key, record in list(SESSION.analyses.items()):
-            if record.created_at <= cutoff and SESSION._cleanup_locked(key):
+            # Retry a requested removal even if the tab that requested it
+            # disconnected before receiving the result. Live tasks keep their TTL.
+            if (key in SESSION.closing or record.created_at <= cutoff) and SESSION._cleanup_locked(key):
                 removed += 1
         # A blocked cleanup must remain retryable. The sweep also must not
         # remove an upload that is still shared by a second analysis.

@@ -35,8 +35,9 @@ def verify_redacted_export(
     exiftool_path: str | os.PathLike[str] | None = None,
     content_probe: ContentProbe | None = None,
     expected_sha256: str | None = None,
+    release_redacted: bool = False,
 ) -> dict[str, Any]:
-    """Verify a final file and return a v4 VerificationReport."""
+    """Verify the file. Only the owning pipeline may release its temporary canvas."""
 
     detections = [dict(detection) for detection in detections]
     decisions = [dict(decision) for decision in decisions]
@@ -83,6 +84,10 @@ def verify_redacted_export(
             except MetadataScanError as exc:
                 raise VerificationError("final metadata scan failed") from exc
 
+            # JPEG coverage needs the pre-encoding canvas above. All content
+            # probes below must use the decoded final file, never that canvas.
+            if release_redacted:
+                redacted.close()
             probe = content_probe or _default_content_probe
             checks = [
                 _verify_region(output, region, detections, probe)

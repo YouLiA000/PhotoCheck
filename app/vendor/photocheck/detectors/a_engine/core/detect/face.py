@@ -20,7 +20,7 @@ from typing import Any, Sequence
 
 from ..config import DEFAULT_CONFIG, FaceConfig
 from ..contract import BBox, Detection
-from ._imgutil import crop, iou, resize_long_side, to_bgr
+from ._imgutil import detector_input, iou, resize_long_side
 
 __all__ = ["FaceHit", "DetectorUnavailable", "available", "detect_faces", "build_detections"]
 
@@ -184,17 +184,10 @@ def _detect_yunet(arr: Any, scale: float, offset: tuple[int, int], bounds: tuple
 def detect_faces(image: Any, roi: Sequence[int] | None = None, cfg: FaceConfig | None = None) -> list[FaceHit]:
     """Detect face regions only. Profile views and masks may be missed, no error."""
     cfg = cfg or DEFAULT_CONFIG.face
-    arr = to_bgr(image)
-    height, width = arr.shape[:2]
-    if arr.size == 0 or height == 0 or width == 0:
+    arr, offset, bounds = detector_input(image, roi)
+    if not arr.size:
         return []
-
-    offset = (0, 0)
-    if roi is not None:
-        arr, offset = crop(arr, roi)
-
     base, scale = resize_long_side(arr, cfg.long_side)
-    bounds = (width, height)
 
     hits: list[FaceHit] = []
     ok, error = _probe_mediapipe(cfg)

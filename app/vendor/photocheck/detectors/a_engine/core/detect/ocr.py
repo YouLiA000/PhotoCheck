@@ -26,10 +26,9 @@ from typing import Any, Sequence
 
 from ..config import DEFAULT_CONFIG, OcrConfig
 from ..contract import BBox
-from ._imgutil import clamp_roi as _clamp_roi
+from ._imgutil import detector_input
 from ._imgutil import iou as _iou
 from ._imgutil import resize_long_side as _resize_long_side
-from ._imgutil import to_bgr as _to_bgr
 from ._imgutil import union as _union
 
 __all__ = ["TextBlock", "DetectorUnavailable", "available", "warmup", "detect_text_blocks"]
@@ -318,16 +317,9 @@ def detect_text_blocks(
         No exception on empty input.
     """
     cfg = cfg or DEFAULT_CONFIG.ocr
-    arr = _to_bgr(image)
-    height, width = arr.shape[:2]
-    if arr.size == 0 or width == 0 or height == 0:
+    arr, offset, (width, height) = detector_input(image, roi)
+    if not arr.size:
         return []
-
-    offset = (0, 0)
-    if roi is not None:
-        rx, ry, rw, rh = _clamp_roi(roi, width, height)
-        arr = arr[ry : ry + rh, rx : rx + rw]
-        offset = (rx, ry)
 
     passes: list[tuple[Any, float]] = []
 

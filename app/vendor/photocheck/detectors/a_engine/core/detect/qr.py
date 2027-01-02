@@ -22,7 +22,7 @@ from typing import Any, Sequence
 from ..config import DEFAULT_CONFIG, QrConfig
 from ..contract import BBox, ContractError, Detection
 from ..secret_store import SecretStore
-from ._imgutil import crop, iou, to_bgr
+from ._imgutil import detector_input, iou
 from .linear import rectified, regular_modules
 from .qr_classify import classify
 from .qr_evidence import count_finder_patterns, has_qr_evidence
@@ -401,16 +401,12 @@ def detect_qr(image: Any, roi: Sequence[int] | None = None, cfg: QrConfig | None
     back to full-image coordinates.
     """
     cfg = cfg or DEFAULT_CONFIG.qr
-    arr = to_bgr(image)
-    height, width = arr.shape[:2]
-    if arr.size == 0 or height == 0 or width == 0:
+    arr, offset, bounds = detector_input(
+        image, roi, expand=lambda box, w, h: _expand_for_quiet_zone(box, w, h, cfg),
+    )
+    if not arr.size:
         return []
 
-    offset = (0, 0)
-    if roi is not None:
-        arr, offset = crop(arr, _expand_for_quiet_zone(roi, width, height, cfg))
-
-    bounds = (width, height)
     hits: list[QRHit] = []
 
     if pyzbar_available():
