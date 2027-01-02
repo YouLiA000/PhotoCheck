@@ -511,11 +511,15 @@ def interrupted_post(route, data, extra_length=0):
     handler.path = route
     handler.headers = {"Content-Length": str(len(data) + extra_length)}
     handler.rfile = BytesIO(data)
-    handler.send_response = handler.send_header = handler.end_headers = lambda *args: None
+    statuses = []
+    handler.send_response = statuses.append
+    handler.send_header = handler.end_headers = lambda *args: None
     handler.wfile = BytesIO()
     with patch.object(handler.wfile, "write", side_effect=ConnectionResetError()):
         handler.do_POST()
     assert handler.close_connection
+    assert len(statuses) == 1
+    return statuses[0]
 
 
 def test_lost_processing_response_discards_only_its_copy(client, example, records):
@@ -542,13 +546,95 @@ def test_interrupted_upload_keeps_other_records_and_drops_private_copy(records, 
         return {"analysis_id": "new"}
 
     monkeypatch.setattr(service, "detect", detect)
-    with patch.object(service, "save_upload", wraps=service.save_upload) as save:
+    with patch.object(service, "store_upload", wraps=service.store_upload) as save:
         interrupted_post(route, example.raw, extra_length=1)
         save.assert_not_called()
         interrupted_post(route, example.raw)
         save.assert_called_once()
     assert len(calls) == int(route.endswith("analyze-upload"))
     assert set(service.UPLOADS.iterdir()) == before and list(session.analyses) == [records]
+
+
+def test_interrupted_step_detection_can_retry_then_remove_last_copy(client, records, example, monkeypatch):
+    assert service.cleanup_analysis(records)["cleared"]
+    session = service.SESSION
+    source = service.save_upload("", example.raw)
+    path = service.resolve_source(source)
+    request = {"source_id": source}
+    ingested = SimpleNamespace(descriptor={"image_id": "img", "width": 32, "height": 32},
+                               detections=(), image=object())
+    monkeypatch.setattr(service, "ingest_image", lambda *a, **kw: nullcontext(ingested))
+    monkeypatch.setattr(service.metadata_review, "categories", lambda image: ())
+    monkeypatch.setattr(service, "analyze_a", lambda *a: SimpleNamespace(
+        detections=(), timings_ms={}, warnings=()))
+
+    assert interrupted_post("/api/detect", json.dumps(request).encode()) == 200
+    assert path.read_bytes() == example.raw
+    assert not session.analyses and session.last_analysis_id is None
+    assert list(session.cleared_ids) == [records]
+    status, body = client("/api/detect", request)
+    assert status == 200
+    key = json.loads(body)["analysis_id"]
+    assert list(session.analyses) == [key]
+    # A lost response for the same upload must not retire a previous tab.
+    assert interrupted_post("/api/detect", json.dumps(request).encode()) == 200
+    assert list(session.analyses) == [key] and session.last_analysis_id == key
+    assert session.get(source, key).path.read_bytes() == example.raw
+    status, body = client("/api/cleanup", {"analysis_id": key})
+    assert status == 200 and json.loads(body)["cleared"]
+    assert not session.analyses and not list(service.UPLOADS.iterdir())
+
+
+@pytest.mark.parametrize("route", ["/api/upload", "/api/analyze-upload"])
+def test_interrupted_cross_format_collision_preserves_active_upload(records, example, monkeypatch, route):
+    session = service.SESSION
+    analysis = session.analyses[records]
+    before = analysis.path.read_bytes()
+    monkeypatch.setattr(service.uuid, "uuid4", lambda: SimpleNamespace(hex=records))
+    assert interrupted_post(route, example.raw) == 409
+    assert session.get(analysis.source_id, records).path.is_file()
+    assert service.resolve_source(analysis.source_id).read_bytes() == before
+    assert list(service.UPLOADS.iterdir()) == [analysis.path]
+
+
+@pytest.mark.parametrize("suffix", [".jpg", ".webp", ".bmp", ".name"])
+def test_upload_key_collision_rejects_other_formats_before_detection(records, example, monkeypatch, suffix):
+    key = "b" * 32
+    other = service.UPLOADS / (key + suffix)
+    other.write_bytes(b"keep")
+    monkeypatch.setattr(service.uuid, "uuid4", lambda: SimpleNamespace(hex=key))
+    with patch.object(service, "detect") as detect, pytest.raises(FileExistsError):
+        service.detect_upload(example.raw)
+    detect.assert_not_called()
+    assert other.read_bytes() == b"keep" and not other.with_suffix(".png").exists()
+
+
+def test_lost_upload_response_uses_the_actual_path_even_if_a_sibling_appears(records, example):
+    handler = object.__new__(server.Handler)
+    handler.rfile = BytesIO(example.raw)
+    paths = []
+
+    def disconnect(result):
+        assert set(result) == {"source_id"}
+        created = service.resolve_source(result["source_id"])
+        other = created.with_suffix(".jpg")
+        other.write_bytes(b"keep")
+        paths.extend([created, other])
+        return False
+
+    handler._json = disconnect
+    handler._upload(len(example.raw), analyze=False)
+    created, other = paths
+    assert not created.exists() and other.read_bytes() == b"keep"
+
+
+def test_ambiguous_legacy_upload_id_never_selects_by_suffix_order(records, example):
+    old = service.SESSION.analyses[records]
+    second = old.path.with_suffix(".png")
+    second.write_bytes(example.raw)
+    with pytest.raises(ValueError, match="冲突"):
+        service.resolve_source(old.source_id)
+    assert old.path.read_bytes() == b"local-only" and second.read_bytes() == example.raw
 
 
 def test_busy_upload_rejected_before_buffering_and_truncated_body_releases_slot(records):

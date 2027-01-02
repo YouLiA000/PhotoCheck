@@ -288,6 +288,13 @@ class Session:
                 raise RuntimeError("上次导出清理失败，请关闭占用文件的程序后重试")
             self.outputs.pop(analysis_id, None)
 
+    def discard_undelivered_detection(self, analysis_id: str) -> None:
+        """A failed /api/detect response never transferred ownership of the upload."""
+        with self.lock:
+            analysis = self.analyses.get(analysis_id)
+            if analysis is not None:
+                self._cleanup_locked(analysis_id, preserve_source=analysis.path, remember=False)
+
     def cleanup(self, analysis_id: str) -> dict[str, bool]:
         with self.lock:
             if analysis_id not in self.analyses:
@@ -299,7 +306,9 @@ class Session:
                         "unknown": not known and not pending}
             return {"cleared": self._cleanup_locked(analysis_id)}
 
-    def _cleanup_locked(self, analysis_id: str, preserve_source: Path | None = None) -> bool:
+    def _cleanup_locked(
+        self, analysis_id: str, preserve_source: Path | None = None, *, remember: bool = True,
+    ) -> bool:
         """Revoke immediately. Retain cleanup targets on partial failure."""
         analysis = self.analyses[analysis_id]
         self.closing.add(analysis_id)
@@ -329,9 +338,10 @@ class Session:
         self.decision_fingerprints.pop(analysis_id, None)
         if self.last_analysis_id == analysis_id:
             self.last_analysis_id = next(reversed(self.analyses), None)
-        self.cleared_ids[analysis_id] = None
-        if len(self.cleared_ids) > 2 * self.max_analyses:
-            self.cleared_ids.popitem(last=False)
+        if remember:
+            self.cleared_ids[analysis_id] = None
+            if len(self.cleared_ids) > 2 * self.max_analyses:
+                self.cleared_ids.popitem(last=False)
         return True
 
     def clear(self) -> None:
@@ -368,6 +378,13 @@ def samples() -> list[dict[str, str]]:
     return items
 
 
+UPLOAD_FORMATS = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "BMP": ".bmp"}
+
+
+def _upload_paths(key: str) -> list[Path]:
+    return [UPLOADS / f"{key}{suffix}" for suffix in UPLOAD_FORMATS.values()]
+
+
 def resolve_source(source_id: str) -> Path:
     """``sample:xxx`` / ``upload:xxx`` → 实际文件路径。"""
     kind, _, key = source_id.partition(":")
@@ -381,16 +398,16 @@ def resolve_source(source_id: str) -> Path:
     if kind == "upload":
         if not re.fullmatch(r"[0-9a-f]{32}", key):
             raise ValueError("上传标识不合法")
-        for suffix in (".jpg", ".png", ".webp", ".bmp"):
-            path = UPLOADS / f"{key}{suffix}"
-            if path.is_file() and _plain_child(path, UPLOADS):
-                return path
+        matches = [path for path in _upload_paths(key) if path.is_file() and _plain_child(path, UPLOADS)]
+        if len(matches) > 1:
+            raise ValueError("上传标识冲突，请重新上传")
+        if matches:
+            return matches[0]
         raise FileNotFoundError("上传文件不存在或已清除")
     raise ValueError("来源格式不合法")
 
 
 MAX_IMAGE_PIXELS = 50_000_000
-UPLOAD_FORMATS = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "BMP": ".bmp"}
 
 
 def _validate_image_bytes(payload: bytes) -> str:
@@ -425,6 +442,12 @@ def _validate_image_bytes(payload: bytes) -> str:
 
 def save_upload(filename: str, payload: bytes) -> str:
     """按真实格式保存上传副本，文件名和扩展名均不作为可信输入。"""
+    # Keep the existing interface without storing the caller's filename.
+    return store_upload(payload)[0]
+
+
+def store_upload(payload: bytes) -> tuple[str, Path]:
+    """Return the private path for rollback. Only the source ID goes to the client."""
     image_format = _validate_image_bytes(payload)
     key = uuid.uuid4().hex
     suffix = UPLOAD_FORMATS[image_format]
@@ -432,13 +455,22 @@ def save_upload(filename: str, payload: bytes) -> str:
     stream = destination.open("xb")
     try:
         with stream:
+            # Claim our own suffix exclusively first. Concurrent writers of a
+            # different format must also see this claim before committing.
+            for sibling in [*_upload_paths(key), destination.with_suffix(".name")]:
+                if sibling == destination:
+                    continue
+                try:
+                    sibling.lstat()
+                except FileNotFoundError:
+                    continue
+                raise FileExistsError("上传标识冲突，请重新上传")
             if stream.write(payload) != len(payload):
                 raise OSError("上传副本写入不完整")
     except BaseException:
         destination.unlink(missing_ok=True)
         raise
-    # 兼容旧调用签名，但不保存用户的原始文件名。
-    return f"upload:{key}"
+    return f"upload:{key}", destination
 
 
 # --------------------------------------------------------------------------
@@ -477,8 +509,7 @@ def _public_detection(item: dict[str, Any]) -> dict[str, Any]:
 
 def detect_upload(payload: bytes) -> dict[str, Any]:
     """Do not leave an untracked original if detection fails."""
-    source_id = save_upload("", payload)
-    source = resolve_source(source_id)
+    source_id, source = store_upload(payload)
     try:
         return detect(source_id)
     except Exception:

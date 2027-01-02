@@ -263,15 +263,19 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     PROCESS_SLOT.release()
             else:
-                result = {"source_id": service.save_upload("", payload)}
+                source_id, uploaded_path = service.store_upload(payload)
+                result = {"source_id": source_id}
             del payload
+        except FileExistsError:
+            self._error(HTTPStatus.CONFLICT, "上传标识冲突，请重新上传")
+            return
         finally:
             UPLOAD_SLOT.release()
         if not self._json(result):
             if analyze:
                 service.cleanup_analysis(result["analysis_id"])
             else:
-                service.resolve_source(result["source_id"]).unlink(missing_ok=True)
+                uploaded_path.unlink(missing_ok=True)
 
     def _download(self, route: str, body: dict) -> None:
         # Only send from the checked snapshot. Slow readers do not hold the
@@ -333,7 +337,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 try:
                     if route == "/api/detect":
-                        self._json(service.detect(str(body.get("source_id") or "")))
+                        result = service.detect(str(body.get("source_id") or ""))
+                        if not self._json(result):
+                            service.SESSION.discard_undelivered_detection(result["analysis_id"])
                         return
                     if route == "/api/cleanup":
                         analysis_id = body.get("analysis_id")
